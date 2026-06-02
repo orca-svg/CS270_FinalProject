@@ -28,11 +28,13 @@ STOP       -> b'\x06' + b'S\x00\x00\x00'
 
 ## 제어 규칙
 
-Hub는 Mac 값을 절대 모터 각도가 아니라 이미지 공간 오차로 처리한다.
+복구된 Hub 프로그램은 고정 카메라 구성을 기준으로 Mac 값을 정규화된 목표값으로
+처리한다.
 
 ```python
-pan_target  = clamp(pan_target  - PAN_SIGN  * pan_err  * GAIN, PAN_MIN,  PAN_MAX)
-tilt_target = clamp(tilt_target - TILT_SIGN * tilt_err * GAIN, TILT_MIN, TILT_MAX)
+pan_target  = clamp(pan_val / 100.0 * PAN_MAX, PAN_MIN, PAN_MAX)
+tilt_target = clamp((tilt_val + 100) / 200.0 * (TILT_MAX - TILT_MIN) + TILT_MIN,
+                    TILT_MIN, TILT_MAX)
 ```
 
 ## 흐름 제어
@@ -51,7 +53,11 @@ Mac 송신기는 readiness를 기다리고 Hub notification이 오래 멈추면 
 | `[SCAN]` | 이름 스캔, UUID fallback, Hub 미발견 |
 | `[BLE]` | BLE 연결, 송신 생략, write 실패 |
 | `[NOTIFY]` | Pybricks command/event notification 시작 |
+| `[STATUS]` | 펌웨어 상태 보고; 사용자 프로그램 `RUNNING` 또는 `STOPPED` |
+| `[ACTION]` | 필요한 사용자 조치, 보통 저장된 Hub 프로그램 선시작 |
+| `[START]` | 명시적 `--auto-start` 원격 시작 시도; 진단 전용 |
 | `[READY]` | 최초 또는 재연결 후 `rdy` 수신 |
+| `[OPEN-LOOP]` | Hub는 `RUNNING`이지만 stdout `rdy`가 없어 per-packet `rdy` 없이 전송 |
 | `[WAIT]` | BLE는 연결됐지만 Hub readiness 미수신 |
 | `[STALE]` | Hub heartbeat/status notification 중단 |
 | `[DISCONNECT]` / `[RECONNECT]` | 링크 끊김과 자동 재스캔 |

@@ -440,9 +440,16 @@ def draw_intercept_overlay(
 
 async def run(args: argparse.Namespace) -> None:
     # BLE sender
-    sender = DryRunSender() if args.dry_run else PybricksBleSender(args.hub_name, args.scan_timeout)
+    sender = DryRunSender() if args.dry_run else PybricksBleSender(
+        args.hub_name,
+        args.scan_timeout,
+        auto_start=args.auto_start,
+        allow_open_loop=args.allow_open_loop,
+    )
     if hasattr(sender, "print_sends"):
         sender.print_sends = args.print_sends
+    if hasattr(sender, "debug_rx"):
+        sender.debug_rx = args.debug_rx
 
     # Camera
     cap = cv2.VideoCapture(args.camera)
@@ -464,6 +471,9 @@ async def run(args: argparse.Namespace) -> None:
     ql_agent  = QTableAgent(qtable_path=args.qtable) if args.mode == "rl" else None
 
     await sender.connect()
+    ready = await sender.wait_until_ready(timeout=args.ready_timeout)
+    if not ready:
+        raise SystemExit("Hub program is not ready; start it with CENTER before running this controller.")
 
     cv2.namedWindow("Balloon Intercept", cv2.WINDOW_NORMAL)
     last_send_time = 0.0
@@ -566,8 +576,12 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--hub-name",        default="Team5",        help="Pybricks Hub BLE 이름")
     p.add_argument("--scan-timeout",    type=float, default=15.0)
+    p.add_argument("--ready-timeout",   type=float, default=30.0)
     p.add_argument("--dry-run",         action="store_true",    help="BLE 없이 명령만 출력")
     p.add_argument("--print-sends",     action="store_true",    help="전송 패킷 출력")
+    p.add_argument("--auto-start",      action="store_true",    help="진단 전용: Hub 프로그램을 원격 시작. 기본은 CENTER 선시작 권장")
+    p.add_argument("--allow-open-loop", action="store_true",    help="진단 전용: stdout/rdy 없이 RUNNING 상태만 보고 전송")
+    p.add_argument("--debug-rx",        action="store_true",    help="BLE notification raw hex와 Hub 실행 상태 출력")
     p.add_argument("--camera",          type=int, default=0)
     p.add_argument("--width",           type=int, default=640)
     p.add_argument("--height",          type=int, default=480)

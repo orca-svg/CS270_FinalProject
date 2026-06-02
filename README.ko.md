@@ -35,8 +35,9 @@ python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements_gesture_bt.txt
 
-# 1. Pybricks Code에서 hub_pybricks_gesture_server.py 업로드, 1회 실행, 연결 해제
-# 2. Mac이 BLE 연결되면 Hub 중앙 버튼으로 저장 프로그램 시작
+# 1. Pybricks Code에서 hub_pybricks_gesture_server.py 업로드 후 연결 해제
+# 2. Hub CENTER 버튼을 먼저 눌러 화면 "BT"와 A/B 휠 회전을 확인
+# 3. 저장 프로그램이 이미 실행 중인 상태에서 Mac 측 컨트롤러 실행
 
 python bt_manual_motor_test.py --hub-name "Team5"
 python gesture_bt_controller.py --hub-name "Team5" --print-sends
@@ -95,8 +96,9 @@ Mac은 Pybricks command/event characteristic에 선행 `0x06`을 붙여 씁니�
 Hub 갱신 규칙:
 
 ```python
-pan_target  = clamp(pan_target  - PAN_SIGN  * pan_err  * GAIN, PAN_MIN,  PAN_MAX)
-tilt_target = clamp(tilt_target - TILT_SIGN * tilt_err * GAIN, TILT_MIN, TILT_MAX)
+pan_target  = clamp(pan_val / 100.0 * PAN_MAX, PAN_MIN, PAN_MAX)
+tilt_target = clamp((tilt_val + 100) / 200.0 * (TILT_MAX - TILT_MIN) + TILT_MIN,
+                    TILT_MIN, TILT_MAX)
 ```
 
 Hub는 패킷 처리 후 `rdy`를 보내고, 유실된 notification으로 교착이 생기지 않도록
@@ -125,10 +127,11 @@ python bt_manual_motor_test.py --hub-name "Team5" --print-sends
 ```text
 [SCAN] name='Team5' timeout=15.0s
 [BLE] connected to Team5
-[NOTIFY] started. Start the saved Hub program with the Hub center button if needed.
+[NOTIFY] started.
+[STATUS] Hub user program: RUNNING ...
 [Hub] READY
 [Hub] ARMED
-[READY] first rdy received.
+[READY] rdy received.
 Starting 4-byte BLE motor test...
 [SEND] M,100,0,0 -> b'M\x64\x00\x00'
 [SEND] M,0,0,1 -> b'M\x00\x00\x01'
@@ -200,8 +203,8 @@ python balloon_intercept.py --hub-name "Team5" --color-picker --print-sends
 |------|:---:|:---:|
 | Pybricks BLE 직결 아키텍처 선택 | Done | P2 |
 | 4바이트 패킷 프로토콜 + `rdy` 흐름 제어 | Done | P2 |
-| Hub 파서 자가 복구 + stdin flush | Done | P2 |
-| Hub 크래시 가시화 (`ERR_*`, `FATAL`, `BTN_STOP`) | Done | P2 |
+| Hub 4바이트 stdin reader + `rdy` heartbeat | Done | P2 |
+| Hub 발사 각도 가시화 (`SHOT_START`, `SHOT_RELEASE`, `SHOT_DONE`) | Done | P2 |
 | 수동 BLE 모터 테스트 | Done | P2 |
 | 손 제스처 BLE 제어 | Done | P3/P2 |
 | 주먹 기반 발사 래치 | Done | P3/P2 |
@@ -241,12 +244,13 @@ python balloon_intercept.py --hub-name "Team5" --color-picker --print-sends
 | 증상 | 가능 원인 | 조치 |
 |------|----------|------|
 | `[SCAN] no matching Hub` | Pybricks Code/SPIKE 앱 점유, Hub 꺼짐, 이름 불일치 | 앱 연결 해제, Hub 재부팅, 재시도; 이름 실패 후 UUID fallback이 실행됨 |
-| `[BLE] connected` 후 `[READY]` 없음 | 저장된 Hub 프로그램 미실행 | Hub 중앙 버튼을 누르고 화면 `BT` 확인 |
-| `[WAIT] Hub program is not sending rdy` | Hub readiness heartbeat 미수신 | Hub 중앙 버튼, Pybricks Code/SPIKE 앱 연결 해제, 화면 `BT` 확인 |
-| `[STALE] Hub is silent` | BLE 링크는 살아 있지만 Hub 프로그램 중단/크래시 | Hub 프로그램 재시작, `[Hub] FATAL...` 로그 확인 |
+| `[BLE] connected` 후 `[READY]` 없음 | 저장된 Hub 프로그램 미실행, 또는 원격 시작 후 첫 stdin 패킷에서 중단 | Mac 스크립트를 끄고 Hub 전원 재시작, CENTER를 먼저 눌러 화면 `BT`와 A/B 휠 회전을 확인한 뒤 Mac 스크립트 재실행 |
+| `[WAIT] Hub program is not sending rdy` | Hub readiness heartbeat 미수신 | Mac 실행 전 저장 프로그램을 먼저 시작; `--debug-rx`로 `[STATUS] RUNNING/STOPPED` 확인 |
+| `[STALE] Hub is silent` | BLE 링크는 살아 있지만 Hub 프로그램 중단/크래시 | 저장된 Hub 프로그램을 재시작하고 `--debug-rx`로 재실행 |
+| Hub 화면이 `BT`에서 곧바로 `X`로 변경 | Hub 프로그램 종료 | 진단 목적이 아니면 `--auto-start` 사용 금지; Hub 버튼으로 저장 프로그램을 먼저 시작한 뒤 Mac 스크립트 실행 |
 | `[DISCONNECT]` / `[RECONNECT]` | BLE 링크 끊김 | Hub 전원/거리 확인; 기본 도구는 `--no-reconnect`가 없으면 3초마다 재스캔 |
-| 모터 방향 반대 | sign 불일치 | Hub 코드의 `PAN_SIGN` 또는 `TILT_SIGN` 반전 |
-| 모터 이동이 너무 작음 | gain 부족 | Hub 코드의 `GAIN`을 조심스럽게 증가 |
+| 모터 방향 반대 | 카메라-포탑 mapping 불일치 | Mac 측 mapping sign을 반전하거나 Hub의 `PAN_MIN`/`PAN_MAX` 조정 |
+| 모터 이동 범위가 부적절 | 목표 각도 범위 불일치 | Hub 코드의 `PAN_MIN`, `PAN_MAX`, `TILT_MIN`, `TILT_MAX` 조정 |
 | macOS에서 카메라 미동작 | 카메라 권한 없음 | Terminal/iTerm/VS Code 카메라 권한 허용 |
 
 ## 2026-06-02 검증 상태

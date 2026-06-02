@@ -28,11 +28,13 @@ STOP       -> b'\x06' + b'S\x00\x00\x00'
 
 ## Control Rule
 
-The Hub treats the Mac values as image-space error, not absolute motor angle.
+The restored Hub program treats Mac values as normalized target values for the
+fixed-camera setup.
 
 ```python
-pan_target  = clamp(pan_target  - PAN_SIGN  * pan_err  * GAIN, PAN_MIN,  PAN_MAX)
-tilt_target = clamp(tilt_target - TILT_SIGN * tilt_err * GAIN, TILT_MIN, TILT_MAX)
+pan_target  = clamp(pan_val / 100.0 * PAN_MAX, PAN_MIN, PAN_MAX)
+tilt_target = clamp((tilt_val + 100) / 200.0 * (TILT_MAX - TILT_MIN) + TILT_MIN,
+                    TILT_MIN, TILT_MAX)
 ```
 
 ## Flow Control
@@ -52,7 +54,11 @@ prints connection state with stable prefixes:
 | `[SCAN]` | Name scan, UUID fallback, or no matching Hub |
 | `[BLE]` | BLE connected, skipped send, or write failure |
 | `[NOTIFY]` | Pybricks command/event notifications started |
+| `[STATUS]` | Firmware status report; user program `RUNNING` or `STOPPED` |
+| `[ACTION]` | Required operator action, usually starting the saved Hub program first |
+| `[START]` | Explicit `--auto-start` remote-start attempt; diagnostic only |
 | `[READY]` | First or reconnect `rdy` received |
+| `[OPEN-LOOP]` | Hub reports `RUNNING` but stdout `rdy` is absent; sender proceeds without per-packet `rdy` gating |
 | `[WAIT]` | BLE is connected but Hub readiness is missing |
 | `[STALE]` | Hub stopped sending heartbeat/status notifications |
 | `[DISCONNECT]` / `[RECONNECT]` | Link loss and automatic rescan |

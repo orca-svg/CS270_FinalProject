@@ -21,10 +21,28 @@ async def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--hub-name", default="Team5")
     parser.add_argument("--scan-timeout", type=float, default=15.0)
-    parser.add_argument("--ready-timeout", type=float, default=20.0)
+    parser.add_argument("--ready-timeout", type=float, default=30.0)
     parser.add_argument("--stale-timeout", type=float, default=2.0)
     parser.add_argument("--no-reconnect", action="store_true", help="Do not rescan after BLE disconnect.")
     parser.add_argument("--print-sends", action="store_true", help="Print every 4-byte packet sent to the Hub.")
+    parser.add_argument(
+        "--auto-start",
+        action="store_true",
+        help="Diagnostic only: send the BLE remote-start command immediately on connect. "
+             "Default: start the saved Hub program with CENTER before running this script. "
+             "Remote start may stop on the first stdin packet on some firmware.",
+    )
+    parser.add_argument(
+        "--debug-rx",
+        action="store_true",
+        help="Print raw hex of every BLE notification and Hub program running-state.",
+    )
+    parser.add_argument(
+        "--allow-open-loop",
+        action="store_true",
+        help="Diagnostic only: send stdin packets when status is RUNNING but stdout/rdy is absent. "
+             "This can stop the Hub program on the current firmware.",
+    )
     args = parser.parse_args()
 
     hub = PybricksBleSender(
@@ -32,8 +50,11 @@ async def main() -> None:
         args.scan_timeout,
         reconnect=not args.no_reconnect,
         stale_timeout=args.stale_timeout,
+        auto_start=args.auto_start,
+        allow_open_loop=args.allow_open_loop,
     )
     hub.print_sends = args.print_sends
+    hub.debug_rx = args.debug_rx
     await hub.connect()
 
     try:

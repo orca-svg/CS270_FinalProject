@@ -235,10 +235,20 @@ def draw_overlay(frame, state: Optional[HandState], last_command: str, mirror: b
 
 
 async def run(args: argparse.Namespace) -> None:
-    sender = DryRunSender() if args.dry_run else PybricksBleSender(args.hub_name, args.scan_timeout)
+    sender = DryRunSender() if args.dry_run else PybricksBleSender(
+        args.hub_name,
+        args.scan_timeout,
+        auto_start=args.auto_start,
+        allow_open_loop=args.allow_open_loop,
+    )
     if hasattr(sender, "print_sends"):
         sender.print_sends = args.print_sends
+    if hasattr(sender, "debug_rx"):
+        sender.debug_rx = args.debug_rx
     await sender.connect()
+    ready = await sender.wait_until_ready(timeout=args.ready_timeout)
+    if not ready:
+        raise SystemExit("Hub program is not ready; start it with CENTER before running this controller.")
 
     camera = OpenCVCamera(args.camera, args.width, args.height)
     detector = create_hand_landmarker(args)
@@ -337,7 +347,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--dry-run", action="store_true", help="Do not connect to BLE; print commands only.")
     p.add_argument("--hub-name", default=DEFAULT_HUB_NAME, help="Pybricks BLE hub name.")
     p.add_argument("--scan-timeout", type=float, default=15.0)
+    p.add_argument("--ready-timeout", type=float, default=30.0)
     p.add_argument("--print-sends", action="store_true", help="Print every command sent to the Hub for debugging.")
+    p.add_argument("--auto-start", action="store_true", help="Diagnostic only: remote-start the Hub program. Prefer pressing CENTER before running.")
+    p.add_argument("--allow-open-loop", action="store_true", help="Diagnostic only: send without stdout/rdy when Hub status is RUNNING.")
+    p.add_argument("--debug-rx", action="store_true", help="Print raw BLE notifications and Hub running-state changes.")
     p.add_argument("--camera", type=int, default=0, help="OpenCV camera index. Use 0 for most webcams.")
     p.add_argument("--width", type=int, default=640)
     p.add_argument("--height", type=int, default=480)

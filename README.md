@@ -35,8 +35,9 @@ python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements_gesture_bt.txt
 
-# 1. Upload hub_pybricks_gesture_server.py in Pybricks Code, run once, then disconnect.
-# 2. Start the saved Hub program with the Hub center button when the Mac connects.
+# 1. Upload hub_pybricks_gesture_server.py in Pybricks Code, then disconnect.
+# 2. Press the Hub CENTER button first; confirm display "BT" and A/B wheels spin.
+# 3. Run the Mac-side controller after the saved Hub program is already running.
 
 python bt_manual_motor_test.py --hub-name "Team5"
 python gesture_bt_controller.py --hub-name "Team5" --print-sends
@@ -96,8 +97,9 @@ alignment is lost.
 Hub update rule:
 
 ```python
-pan_target  = clamp(pan_target  - PAN_SIGN  * pan_err  * GAIN, PAN_MIN,  PAN_MAX)
-tilt_target = clamp(tilt_target - TILT_SIGN * tilt_err * GAIN, TILT_MIN, TILT_MAX)
+pan_target  = clamp(pan_val / 100.0 * PAN_MAX, PAN_MIN, PAN_MAX)
+tilt_target = clamp((tilt_val + 100) / 200.0 * (TILT_MAX - TILT_MIN) + TILT_MIN,
+                    TILT_MIN, TILT_MAX)
 ```
 
 Hub replies with `rdy` after processed packets and also sends a periodic heartbeat
@@ -128,10 +130,11 @@ Expected path:
 ```text
 [SCAN] name='Team5' timeout=15.0s
 [BLE] connected to Team5
-[NOTIFY] started. Start the saved Hub program with the Hub center button if needed.
+[NOTIFY] started.
+[STATUS] Hub user program: RUNNING ...
 [Hub] READY
 [Hub] ARMED
-[READY] first rdy received.
+[READY] rdy received.
 Starting 4-byte BLE motor test...
 [SEND] M,100,0,0 -> b'M\x64\x00\x00'
 [SEND] M,0,0,1 -> b'M\x00\x00\x01'
@@ -204,8 +207,8 @@ Status legend: Done = complete, Next = active priority, Planned = queued.
 |--------|:------:|:-----:|
 | Pybricks BLE direct architecture selected | Done | P2 |
 | 4-byte packet protocol + `rdy` flow control | Done | P2 |
-| Hub parser self-recovery + stdin flush | Done | P2 |
-| Hub crash visibility (`ERR_*`, `FATAL`, `BTN_STOP`) | Done | P2 |
+| Hub fixed 4-byte stdin reader + `rdy` heartbeat | Done | P2 |
+| Hub shot-angle visibility (`SHOT_START`, `SHOT_RELEASE`, `SHOT_DONE`) | Done | P2 |
 | Manual BLE motor test | Done | P2 |
 | Hand gesture control over BLE | Done | P3/P2 |
 | Fist-triggered fire latch | Done | P3/P2 |
@@ -246,12 +249,13 @@ in short slots.
 | Symptom | Likely cause | Action |
 |---------|--------------|--------|
 | `[SCAN] no matching Hub` | Pybricks Code/SPIKE app still connected, Hub off, or wrong name | Disconnect apps, power-cycle Hub, retry; UUID fallback runs after name miss |
-| `[BLE] connected` but no `[READY]` | Saved Hub program not running | Press Hub center button; confirm Hub display shows `BT` |
-| `[WAIT] Hub program is not sending rdy` | Hub has not sent readiness heartbeat | Press Hub center button, disconnect Pybricks Code/SPIKE app, confirm display shows `BT` |
-| `[STALE] Hub is silent` | BLE link alive but Hub program stopped/crashed | Restart Hub program and check `[Hub] FATAL...` output |
+| `[BLE] connected` but no `[READY]` | Saved Hub program is not running, or was started remotely and stopped on first stdin packet | Stop the Mac script, power-cycle the Hub, press CENTER first, confirm display shows `BT` and A/B wheels spin, then rerun the Mac script |
+| `[WAIT] Hub program is not sending rdy` | Hub readiness heartbeat missing | Start the saved Hub program before the Mac script; use `--debug-rx` to check `[STATUS] RUNNING/STOPPED` |
+| `[STALE] Hub is silent` | BLE link alive but Hub program stopped/crashed | Restart the saved Hub program and rerun with `--debug-rx` |
+| Hub display changes `BT` -> `X` right after start | Hub program exited | Avoid `--auto-start`; start the saved program with the Hub button first, then run the Mac script |
 | `[DISCONNECT]` / `[RECONNECT]` | BLE link dropped | Keep Hub nearby and powered; default tools rescan every 3 seconds unless `--no-reconnect` is used |
-| Motor moves opposite direction | Sign mismatch | Flip `PAN_SIGN` or `TILT_SIGN` in Hub code |
-| Motor barely moves | Gain too low | Increase `GAIN` in Hub code carefully |
+| Motor moves opposite direction | Camera-to-turret mapping mismatch | Flip the relevant sign in the Mac-side mapping or adjust `PAN_MIN`/`PAN_MAX` |
+| Motor range too small/large | Target angle range mismatch | Tune `PAN_MIN`, `PAN_MAX`, `TILT_MIN`, or `TILT_MAX` in Hub code |
 | Camera cannot open on macOS | Camera permission missing | Grant Terminal/iTerm/VS Code camera access |
 
 ## Verified As Of 2026-06-02
