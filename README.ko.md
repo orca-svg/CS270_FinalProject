@@ -66,18 +66,21 @@ python balloon_intercept.py --hub-name "Team5" --print-sends
 
 ```text
 gesture_bt/
-  pybricks_ble.py                # 공유 BLE 스캔 / 재연결 / readiness / 진단
-  bt_manual_motor_test.py        # 카메라 없이 BLE + 모터 경로 테스트
-  bt_verify_restart_shot.py      # 발사 + 강제 재시작 검증
-  camera_check.py                # macOS/OpenCV 카메라 권한 확인
-  hub_angle_reader.py            # 홈 캘리브레이션용 D/F/C 절대 각도 읽기
-  gesture_bt_controller.py       # 손 제스처 컨트롤러
-  balloon_intercept.py           # HSV 탐지 + 포물선 예측 + 자동 발사
-  hub_pybricks_gesture_server.py # Hub 측 BLE 서버 + 모터 상태 머신
+  pybricks_ble.py                  # 공유 BLE 스캔 / 재연결 / readiness / 진단
+  bt_manual_motor_test.py          # 카메라 없이 BLE + 모터 경로 테스트
+  bt_verify_restart_shot.py        # 발사 + 강제 재시작 검증
+  camera_check.py                  # macOS/OpenCV 카메라 권한 확인
+  hub_angle_reader.py              # 홈 캘리브레이션용 D/F/C 절대 각도 읽기
+  calibrate_angle_regression.py    # 캘리브레이션 샘플로 픽셀→각도 2차 회귀 모델 피팅
+  gesture_bt_controller.py         # 손 제스처 컨트롤러
+  balloon_intercept.py             # HSV 탐지 + 포물선 예측 + 자동 발사
+  hub_pybricks_gesture_server.py   # Hub 측 BLE 서버 + 모터 상태 머신
   requirements_gesture_bt.txt
 
-docs/                            # 심화 기술 문서 (영문 + ko/)
-  ARCHITECTURE.md  PROTOCOL.md  STATE_MACHINES.md  PREDICTION.md
+docs/                              # 심화 기술 문서 (영문 + ko/)
+  ARCHITECTURE.md  PROTOCOL.md  STATE_MACHINES.md  PREDICTION.md  GITHUB_WORKFLOW.md
+  archives/                        # 아카이브된 설계 결정 및 복구 워크플로우
+  ko/                              # 기술 문서 한국어 번역
 ```
 
 MediaPipe hand-landmarker 모델은 최초 실행 시 다운로드되며 Git에서 무시된다.
@@ -256,7 +259,7 @@ python bt_verify_restart_shot.py --hub-name "Team5" --print-sends --debug-rx \
 | 재연결 replay 보호: aim-only, `fire=1` 재전송 없음 | ✅ | P2 |
 | `SHOT f/d` 기반 발사 캘리브레이션 데이터 로깅 | ✅ | P5 |
 | 팀 역할 + README 대시보드 + 문서 | ✅ | P5 |
-| 카메라-포탑 캘리브레이션 회귀 | 🔜 | P5 · P2 |
+| 카메라-포탑 캘리브레이션 회귀 (`calibrate_angle_regression.py`) | 🔜 | P5 · P2 |
 | 결정적 녹화 영상 리플레이 하네스 | 🔜 | P5 |
 | 표적 강건성 (면적 게이트, 연속 추적, 소실 복구) | ⬜ | P3 |
 | 체공 시간 + 지연 캘리브레이션 | ⬜ | P4 · P5 |
@@ -267,7 +270,7 @@ python bt_verify_restart_shot.py --hub-name "Team5" --print-sends --debug-rx \
 
 | # | 항목 | 담당 | 중요한 이유 | 기기? |
 |:-:|------|:----:|------------|:----:|
-| 1 | **카메라-포탑 캘리브레이션 회귀** | P5 · P2 | 이제 `SHOT f/d` row가 기록된다. 다음 단계는 충분한 샘플을 모아 픽셀→각도 보정식을 맞추는 것이다. 정확도를 가장 크게 좌우한다. | 🔴 예 |
+| 1 | **카메라-포탑 캘리브레이션 회귀** | P5 · P2 | `SHOT f/d` row가 기록되고, `calibrate_angle_regression.py`로 2차 픽셀→각도 모델을 피팅할 수 있다. 다음 단계는 충분한 샘플 수집 후 회귀 실행. 정확도를 가장 크게 좌우한다. | 🔴 예 |
 | 2 | **녹화 영상 리플레이 하네스** | P5 | 결정적 클립 리플레이 모드를 추가하면 P3/P4가 동일 입력에서 감지/예측 변경을 비교할 수 있다. | 🟢 아니오 |
 | 3 | **표적 강건성** | P3 | 최소/최대 면적 게이팅, 프레임 간 연속성, 소실 복구로 false lock과 오발을 줄인다. | 🟢 아니오 |
 | 4 | **체공 시간 / 지연 캘리브레이션** | P4 · P5 | BLE + 처리 + 발사체 지연이 올바른 리드를 결정한다. 측정하여 예측기에 반영한다. | 🔴 예 |

@@ -67,18 +67,21 @@ python balloon_intercept.py --hub-name "Team5" --print-sends
 
 ```text
 gesture_bt/
-  pybricks_ble.py                # Shared BLE scan / reconnect / readiness / diagnostics
-  bt_manual_motor_test.py        # BLE + motor path test (no camera)
-  bt_verify_restart_shot.py      # Fire + forced-restart verification
-  camera_check.py                # macOS/OpenCV camera permission check
-  hub_angle_reader.py            # Read D/F/C absolute motor angles for home calibration
-  gesture_bt_controller.py       # Hand-gesture controller
-  balloon_intercept.py           # HSV detection + parabolic prediction + auto-fire
-  hub_pybricks_gesture_server.py # Hub-side BLE server + motor state machine
+  pybricks_ble.py                  # Shared BLE scan / reconnect / readiness / diagnostics
+  bt_manual_motor_test.py          # BLE + motor path test (no camera)
+  bt_verify_restart_shot.py        # Fire + forced-restart verification
+  camera_check.py                  # macOS/OpenCV camera permission check
+  hub_angle_reader.py              # Read D/F/C absolute motor angles for home calibration
+  calibrate_angle_regression.py    # Fit quadratic pixel→angle regression from calibration samples
+  gesture_bt_controller.py         # Hand-gesture controller
+  balloon_intercept.py             # HSV detection + parabolic prediction + auto-fire
+  hub_pybricks_gesture_server.py   # Hub-side BLE server + motor state machine
   requirements_gesture_bt.txt
 
-docs/                            # Deep-dive technical docs (EN + ko/)
-  ARCHITECTURE.md  PROTOCOL.md  STATE_MACHINES.md  PREDICTION.md
+docs/                              # Deep-dive technical docs (EN + ko/)
+  ARCHITECTURE.md  PROTOCOL.md  STATE_MACHINES.md  PREDICTION.md  GITHUB_WORKFLOW.md
+  archives/                        # Archived design decisions and recovery workflows
+  ko/                              # Korean translations of technical docs
 ```
 
 The MediaPipe hand-landmarker model downloads on first run and is Git-ignored.
@@ -263,7 +266,7 @@ Passing output includes `SERVER_VERSION gesture_server_2026_06_03_fire_spinup_st
 | Reconnect replay protection: aim-only, never `fire=1` | ✅ | P2 |
 | Fire calibration dataset logging on `SHOT f/d` | ✅ | P5 |
 | Team roles + README dashboard + docs | ✅ | P5 |
-| Camera-to-turret calibration regression | 🔜 | P5 · P2 |
+| Camera-to-turret calibration regression (`calibrate_angle_regression.py`) | 🔜 | P5 · P2 |
 | Deterministic recorded-video replay harness | 🔜 | P5 |
 | Target robustness (area gate, continuity, lost-target recovery) | ⬜ | P3 |
 | Flight-time + latency calibration | ⬜ | P4 · P5 |
@@ -274,7 +277,7 @@ Passing output includes `SERVER_VERSION gesture_server_2026_06_03_fire_spinup_st
 
 | # | Item | Owner | Why it matters | Device? |
 |:-:|------|:-----:|----------------|:-------:|
-| 1 | **Camera-to-turret calibration regression** | P5 · P2 | `SHOT f/d` rows are now logged; next step is collecting enough samples and fitting pixel→angle correction. Biggest accuracy lever. | 🔴 Yes |
+| 1 | **Camera-to-turret calibration regression** | P5 · P2 | `SHOT f/d` rows are now logged; `calibrate_angle_regression.py` fits a quadratic pixel→angle model from samples. Next step: collect calibration samples and run regression. Biggest accuracy lever. | 🔴 Yes |
 | 2 | **Recorded-video replay harness** | P5 | A deterministic clip-replay mode lets P3/P4 compare detection/prediction changes on identical input without occupying the robot. | 🟢 No |
 | 3 | **Target robustness** | P3 | Min/max area gating, frame-to-frame continuity, and lost-target recovery cut false locks and accidental shots. | 🟢 No |
 | 4 | **Flight-time / latency calibration** | P4 · P5 | BLE + processing + projectile delay set the correct lead; measure and fold into the predictor. | 🔴 Yes |
