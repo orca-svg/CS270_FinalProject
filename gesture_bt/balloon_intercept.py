@@ -38,6 +38,10 @@ from pybricks_ble import DEFAULT_HUB_NAME, DryRunSender, PybricksBleSender, clam
 
 
 PAN_MAX_DEG = 35
+# Fixed camera: flip the camera-x -> pan mapping so the turret turns toward the
+# target's real-world side (the raw mapping aimed left/right reversed). Set to +1
+# if a future build mounts the pan motor the other way.
+PAN_SIGN = -1
 TILT_MIN_DEG = 0
 TILT_MAX_DEG = 120.0
 
@@ -140,7 +144,7 @@ class FireDatasetLogger:
 
 
 def pixel_to_motor_vals(px: int, py: int, frame_w: int, frame_h: int) -> tuple[int, int]:
-    pan_deg = (px - frame_w / 2) / (frame_w / 2) * PAN_MAX_DEG * 1.1
+    pan_deg = PAN_SIGN * (px - frame_w / 2) / (frame_w / 2) * PAN_MAX_DEG * 1.1
     pan_deg = max(-PAN_MAX_DEG, min(PAN_MAX_DEG, pan_deg))
     pan_val = int(pan_deg / PAN_MAX_DEG * 100)
 
