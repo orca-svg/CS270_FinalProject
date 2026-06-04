@@ -12,8 +12,11 @@ Mac / laptop  ──Pybricks BLE (GATT c5f50002-…)──►  SPIKE Prime Hub  
 ```
 
 공유 저장소는 Pybricks BLE 구현, 기술 문서, 재현 가능한 실행/검증 절차를 담는다.
-주력 플랫폼은 macOS이며, Windows 스레드 변형(`*_win.py`)과 로봇 없이 도는 오프라인
-도구(`*_offline.py`)가 비전/예측 작업용으로 주력 경로와 함께 들어 있다.
+정본 스크립트는 스레드 구조라 **macOS와 Windows에서 동일하게 실행**된다 — Bleak BLE
+루프는 백그라운드 스레드에서 돌고 OpenCV는 메인 스레드를 차지한다(macOS는 GUI가
+메인 스레드를 점유해야 하고, Windows COM 스레딩 충돌도 함께 회피). 로봇 없이 도는
+오프라인 도구(`*_offline.py`)가 비전/예측 작업용으로 함께 있으며, 대체된 단일 스레드 /
+중앙 게이트 구버전은 `gesture_bt/legacy/`에 보존한다.
 
 ---
 
@@ -44,7 +47,7 @@ Mac 측 진입점은 3개이며, 모두 `pybricks_ble.py`로 BLE를 공유한다
 |---------|------|:---------:|
 | **`bt_manual_motor_test.py`** | 카메라 없이 BLE + 모터 배선 검증. **가장 먼저 실행.** | ✅ 예 |
 | **`gesture_bt_controller.py`** | 손 제스처 제어(MediaPipe): 손바닥 조준, 주먹 발사. | ✅ 예 |
-| **`balloon_intercept.py`** | C-RAM 데모: 빨간 표적 탐지 + 포물선 리드샷 + 자동 발사. | ✅ 예 |
+| **`balloon_intercept.py`** | C-RAM 데모: 빨간 표적 탐지 + 3D 공기저항/중력 리드샷 + 각도 무관 발사. | ✅ 예 |
 
 ```bash
 # 1) 배선 확인 (로봇 필요)
@@ -61,11 +64,10 @@ python balloon_intercept.py --hub-name "Team5" --print-sends
 > Pybricks Code/SPIKE App 연결을 끊은 뒤, Mac 스크립트가 저장된 Hub 프로그램을
 > 자동 시작하게 둔다.
 
-> **Windows / 로봇 없는 변형.** Windows에서는 `gesture_bt_controller_win.py` 또는
-> `balloon_intercept_win.py`를 실행한다 — Bleak BLE 루프를 백그라운드 스레드에서
-> 돌리고 OpenCV를 메인 스레드에 두어 Windows COM 스레딩 충돌을 피한다. 로봇 없이
-> 비전/예측을 개발하려면 `balloon_tracker_offline.py`, `hand_tracker_offline.py`가
-> BLE 없이 카메라만으로 동작한다.
+> **크로스플랫폼.** 동일한 `gesture_bt_controller.py`, `balloon_intercept.py`가
+> macOS와 Windows에서 그대로 실행된다 — Bleak BLE 루프는 백그라운드 스레드, OpenCV는
+> 메인 스레드. 로봇 없이 비전/예측을 개발하려면 `balloon_tracker_offline.py`,
+> `hand_tracker_offline.py`가 BLE 없이 카메라만으로 동작한다.
 
 ---
 
@@ -79,28 +81,29 @@ gesture_bt/
   camera_check.py                    # macOS/OpenCV 카메라 권한 확인
   hub_angle_reader.py                # 홈 캘리브레이션용 D/F/C 절대 각도 읽기
   calibrate_angle_regression.py      # 기록된 명중점으로 픽셀→팬/틸트 각도 보정식 피팅
-  gesture_bt_controller.py           # 손 제스처 컨트롤러 (macOS / 단일 asyncio 루프)
-  gesture_bt_controller_win.py       # Windows 변형: Bleak는 백그라운드 스레드, OpenCV는 메인 스레드
-  balloon_intercept.py               # HSV 탐지 + 포물선 예측 + 자동 발사
-  balloon_intercept_win.py           # balloon_intercept의 Windows 스레드 변형
+  gesture_bt_controller.py           # 손 제스처 컨트롤러 (스레드 BLE, macOS + Windows)
+  balloon_intercept.py               # HSV + 3D 공기저항/중력 리드샷 + 각도 무관 발사 (스레드 BLE)
   hub_pybricks_gesture_server.py     # Hub 측 BLE 서버 + 모터 상태 머신
-  hub_pybricks_gesture_server_bak.py # 이전 Hub 서버 빌드 백업본
   requirements_gesture_bt.txt
+  legacy/                            # 대체된 구버전 보존(참고용)
+    balloon_intercept_centered.py        # 구 단일 스레드, 화면 중앙 발사 게이트, 포물선 예측
+    gesture_bt_controller_centered.py     # 구 단일 스레드 손 컨트롤러
+    hub_pybricks_gesture_server_bak.py    # 이전 Hub 서버 빌드 백업본
 
 balloon_tracker_offline.py           # 로봇 없이 도는 3D 물리 풍선 트래커 (카메라 + 마우스 HSV 스포이드)
 hand_tracker_offline.py              # 로봇 없이 도는 MediaPipe 손/제스처 테스터
 balloon_aimbot_design.md             # 풍선 궤적 + 자동조준 설계 노트 (공기저항, 리드샷)
 models/
-  hand_landmarker.task               # 오프라인 / Windows 용으로 동봉한 MediaPipe 모델
+  hand_landmarker.task               # 오프라인 도구용으로 동봉한 MediaPipe 모델
 
 docs/                                # 심화 기술 문서 (영문 + ko/)
   ARCHITECTURE.md  PROTOCOL.md  STATE_MACHINES.md  PREDICTION.md
 ```
 
-macOS 스크립트(`gesture_bt_controller.py`, `balloon_intercept.py`)는 최초 실행 시
+비전 스크립트(`gesture_bt_controller.py`, `balloon_intercept.py`)는 최초 실행 시
 MediaPipe hand-landmarker 모델을 `gesture_bt/models/`에 다운로드하며 이 경로는
-Git에서 무시된다. 오프라인 도구와 Windows 스레드 변형이 다운로드 없이 동작하도록
-저장소 루트 `models/hand_landmarker.task`에 사본을 커밋해 둔다. 발사 캘리브레이션
+Git에서 무시된다. 오프라인 도구가 다운로드 없이 동작하도록 저장소 루트
+`models/hand_landmarker.task`에 사본을 커밋해 둔다. 발사 캘리브레이션
 중 생성되는 `gesture_bt/aim_dataset.csv`는 Git에서 무시된다. 로컬 하네스 파일,
 가상환경, 다른 사이드 프로젝트도 무시하여 팀원/교수/TA가 보는 GitHub 저장소를
 실행 코드와 문서 중심으로 유지한다.
@@ -204,28 +207,64 @@ python gesture_bt_controller.py --hub-name "Team5" --print-sends
 python balloon_intercept.py --hub-name "Team5" --print-sends
 ```
 
-HSV로 빨간 표적을 감지하고, EMA로 부드럽게 추정한 속도 + 수직 가속도로 미래
-탄착점을 예측한다. 자동 발사는 한 표적 1발 상태기계로 동작한다:
-`TRACKING -> LOCKED -> FIRED_FOR_TARGET -> REARM_WAIT`. 예측점이 lock window 안에
-`--fire-confirm-frames` 프레임 연속 들어올 때만 `fire=1`을 보내며, 발사 후 같은
-연속 표적에는 `--target-lost-rearm`초 동안 사라지기 전까지 조준 명령만 보낸다.
+HSV로 빨간 표적을 감지하고, 바운딩 박스 크기로 **3D 위치(깊이)**를 추정한 뒤
+**공기저항 + 중력 리드샷 시뮬레이션**을 돌려 예측 탄착점을 다시 픽셀로 역투사한다.
+카메라가 **고정**이라 `pixel_to_motor_vals`가 표적이 화면 어디에 있든 그 절대
+pan/tilt 각도로 포탑을 조준한다 — **중앙에 올 필요가 없다.** 한 표적 1발 상태기계
+`TRACKING -> LOCKED -> FIRED_FOR_TARGET -> REARM_WAIT`로, 표적이 **연속 약 0.4초**
+감지되면 `fire=1`을 보낸다. 발사 후 같은 연속 표적에는 `--target-lost-rearm`초 동안
+사라지기 전까지 조준 명령만 보낸다.
+
+발사 시 Mac은 명령한 조준각을, Hub는 실측 엔코더각을 각각 출력한다:
+
+```text
+[FIRE]    target=(531,202) predict=(537,210) aim pan=+33.4deg tilt=72.1deg (pan_val=95 tilt_val=20)
+[DATASET] sample 1: x=531 y=202 pan_angle=-138 tilt_angle=52 -> aim_dataset.csv
+```
 
 | 옵션 | 목적 |
 |------|------|
-| `--flight-time` | 포물선 예측에 쓰는 발사체 도달 예상 시간 |
-| `--fire-px` | 화면 중심 lock window 픽셀 크기 |
-| `--fire-confirm-frames` | 발사 전 lock window 안에 연속으로 들어와야 하는 프레임 수(기본 `2`) |
-| `--target-lost-rearm` | 다음 발사를 허용하기 위해 표적이 사라져야 하는 시간(기본 `0.5`) |
+| `--dry-run` | BLE 없이 비전 + 로그만 실행(로봇 불필요) |
 | `--no-fire` | `fire=1` 없이 추적/조준만 수행 |
+| `--target-lost-rearm` | 다음 발사를 허용하기 위해 표적이 사라져야 하는 시간(기본 `0.5`) |
 | `--min-area` | 빨간 contour 최소 면적 |
+| `--mirror` / `--no-mirror` | 카메라 영상 좌우 반전(기본 반전) |
 | `--send-interval` | BLE 명령 최소 전송 간격 |
-| `--post-recovery-replay` | BLE/Hub 복구 직후 aim-only replay 시간; `fire=1`은 재전송하지 않음 |
 | `--dataset` / `--no-dataset` | `SHOT`과 결합한 캘리브레이션 row를 `aim_dataset.csv`에 저장/비활성화 |
 | `--camera`, `--width`, `--height` | 카메라 인덱스와 프레임 크기 |
 | `--no-auto-start` | Mac 측 원격 START 비활성화 |
 | `--connect-timeout` | BLE 연결 타임아웃(초, 기본 `45`) |
 | `--connect-attempts` | 포기 전 BLE 스캔/연결 재시도 횟수(기본 `5`) |
 | `--keep-hub-running` | 카메라 스크립트 종료 후에도 Hub 프로그램 유지(기본은 `STOP` 전송으로 재실행 준비) |
+
+> 약 `0.4초` 연속 감지 락은 현재 `balloon_intercept.py` 안의 상수다. `--fire-px` /
+> `--fire-confirm-frames`는 남아 있지만 더 이상 발사를 게이트하지 않는다. 옛 화면
+> 중앙 게이트 동작은 `legacy/balloon_intercept_centered.py`에 있다.
+
+#### 풍선 명중 테스트 (단계별)
+
+목표: 고정 카메라 앞에 빨간 풍선을 들고, 포탑이 그 각도로 조준해 발사하게 한 뒤,
+인식 위치 + 발사 각도를 로그로 뽑아 명중 여부를 확인한다.
+
+1. **Hub**: [Pybricks Code](https://code.pybricks.com)에서 `hub_pybricks_gesture_server.py`를
+   1회 실행 → **Stop** → Pybricks Code 연결 해제(BLE를 놓아줘야 함).
+2. **Mac/Windows**: venv 활성화 후 러너 실행(양쪽 동일 명령):
+   ```bash
+   cd gesture_bt && source .venv/bin/activate    # Windows: .venv\Scripts\activate
+   python3 -u balloon_intercept.py --hub-name "Team5" --print-sends
+   ```
+   `[BLE Thread]` 준비 및 `Threaded Interceptor Started` 배너를 기다린다.
+3. **(선택) 먼저 dry run**: `--dry-run`으로 로봇 없이 탐지 + `[FIRE]` 로그를 확인하거나,
+   `--no-fire`로 발사 없이 조준만 본다.
+4. **풍선을 화면 아무 위치에나** 가만히 든다. 초록 박스/점=인식, 빨간 원=예측 탄착.
+   포탑이 그 각도로 회전하고 `LOCKING: x.xxs` 카운트다운이 0이 되면 발사한다.
+5. **로그 확인**(`[FIRE]`=명령 조준각(deg)+인식 픽셀, `[DATASET]`=발사 순간 Hub 엔코더각).
+   매 발사마다 `gesture_bt/aim_dataset.csv`에 한 줄씩 기록된다.
+6. 같은 풍선 **재발사**는 `--target-lost-rearm`초 동안 화면 밖으로 뺐다가 다시 들인다.
+   **종료**는 `q`(`STOP` 전송).
+
+팁: 풍선 색이 다르면 `red_mask()`의 빨강 HSV 범위를 조정하고, 작은 빨간 잡음은
+`--min-area`를 올려 거른다.
 
 ### 4. 발사와 재연결 검증
 
@@ -266,7 +305,7 @@ python bt_verify_restart_shot.py --hub-name "Team5" --print-sends --debug-rx \
 | Hub 절대 홈 캘리브레이션 (`F=-172`, `D=-20`, `C=43`) | ✅ | P2 · P5 |
 | 수동 BLE 모터 테스트 | ✅ | P2 |
 | 손 제스처 제어 + 주먹 발사 래치 | ✅ | P3 · P2 |
-| 풍선/표적 HSV 요격 + 포물선 예측 | ✅ | P3 · P4 |
+| 풍선/표적 HSV 요격 + 3D 공기저항/중력 리드샷, 각도 무관 발사 | ✅ | P3 · P4 |
 | 한 표적 1발 자동 발사 FSM | ✅ | P2 · P4 |
 | Mac 측 원격 START + `rdy` 흐름 제어 | ✅ | P2 |
 | 재연결 replay 보호: aim-only, `fire=1` 재전송 없음 | ✅ | P2 |

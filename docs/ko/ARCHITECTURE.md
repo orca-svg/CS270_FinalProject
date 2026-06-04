@@ -28,10 +28,9 @@ flowchart LR
 
 | 구성 요소 | 파일 |
 |-----------|------|
-| 손 제스처 제어 (macOS) | `gesture_bt/gesture_bt_controller.py` |
-| 손 제스처 제어 (Windows, 스레드) | `gesture_bt/gesture_bt_controller_win.py` |
-| 풍선/표적 요격 (macOS) | `gesture_bt/balloon_intercept.py` |
-| 풍선/표적 요격 (Windows, 스레드) | `gesture_bt/balloon_intercept_win.py` |
+| 손 제스처 제어 (스레드, macOS + Windows) | `gesture_bt/gesture_bt_controller.py` |
+| 풍선/표적 요격 (스레드, macOS + Windows) | `gesture_bt/balloon_intercept.py` |
+| 레거시 단일 스레드 / 중앙 게이트 빌드 | `gesture_bt/legacy/` |
 | Hub 펌웨어 | `gesture_bt/hub_pybricks_gesture_server.py` |
 | BLE/모터 스모크 테스트 | `gesture_bt/bt_manual_motor_test.py` |
 | 카메라→각도 캘리브레이션 | `gesture_bt/calibrate_angle_regression.py` |

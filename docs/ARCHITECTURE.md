@@ -30,10 +30,9 @@ local harness configuration.
 
 | Component | File |
 |-----------|------|
-| Hand gesture control (macOS) | `gesture_bt/gesture_bt_controller.py` |
-| Hand gesture control (Windows, threaded) | `gesture_bt/gesture_bt_controller_win.py` |
-| Balloon/target interception (macOS) | `gesture_bt/balloon_intercept.py` |
-| Balloon/target interception (Windows, threaded) | `gesture_bt/balloon_intercept_win.py` |
+| Hand gesture control (threaded, macOS + Windows) | `gesture_bt/gesture_bt_controller.py` |
+| Balloon/target interception (threaded, macOS + Windows) | `gesture_bt/balloon_intercept.py` |
+| Legacy single-thread / center-gated builds | `gesture_bt/legacy/` |
 | Hub firmware | `gesture_bt/hub_pybricks_gesture_server.py` |
 | BLE/motor smoke test | `gesture_bt/bt_manual_motor_test.py` |
 | Camera→angle calibration | `gesture_bt/calibrate_angle_regression.py` |

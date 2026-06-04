@@ -1,19 +1,11 @@
 #!/usr/bin/env python3
-"""Hand gesture controller for LEGO SPIKE Prime over Pybricks BLE.
+"""Hand gesture controller for LEGO SPIKE Prime over Pybricks BLE (threaded, cross-platform).
 
-This version uses the current MediaPipe Tasks API instead of the removed
-`mp.solutions.hands` API. It works with recent MediaPipe releases such as
-0.10.30+ and Python versions where `mediapipe.solutions` is no longer present.
-
-Run on a Mac/laptop with a webcam.
-It detects one hand with MediaPipe Hand Landmarker, converts hand position into
-pan/tilt motor speed commands, and sends commands directly to the Hub over
-Bluetooth.
-
-Default gesture contract:
-  - Open hand / visible palm: pan and tilt follow hand offset.
-  - Open hand -> closed fist transition: send one fire latch.
-  - Keyboard q: quit and STOP.
+Canonical hand-gesture controller. Runs the asyncio Bleak loop in a background
+thread while keeping the OpenCV GUI in the main thread. This layout is required on
+macOS (the GUI event loop must own the main thread) and also avoids COM threading
+conflicts on Windows, so the same file runs on both. The legacy single-thread
+version is kept under gesture_bt/legacy/ for reference.
 """
 
 from __future__ import annotations
@@ -23,6 +15,8 @@ import asyncio
 import contextlib
 import time
 import urllib.request
+import threading
+import queue
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Sequence, Tuple
@@ -50,16 +44,12 @@ except Exception as exc:
 
 from pybricks_ble import DEFAULT_HUB_NAME, DryRunSender, PybricksBleSender, clamp
 
-# Official MediaPipe Hand Landmarker model. The controller downloads it once if
-# it is not already present locally.
 DEFAULT_MODEL_URL = (
     "https://storage.googleapis.com/mediapipe-models/hand_landmarker/"
     "hand_landmarker/float16/1/hand_landmarker.task"
 )
-DEFAULT_MODEL_PATH = Path(__file__).resolve().parent / "models" / "hand_landmarker.task"
+DEFAULT_MODEL_PATH = Path(__file__).resolve().parent.parent / "models" / "hand_landmarker.task"
 
-# MediaPipe hand landmark connections. Defined locally so the code no longer
-# depends on the removed mp.solutions.hands.HAND_CONNECTIONS constant.
 HAND_CONNECTIONS = (
     (0, 1), (1, 2), (2, 3), (3, 4),
     (0, 5), (5, 6), (6, 7), (7, 8),
@@ -68,7 +58,6 @@ HAND_CONNECTIONS = (
     (13, 17), (17, 18), (18, 19), (19, 20),
     (0, 17),
 )
-
 
 @dataclass
 class HandState:
@@ -79,7 +68,6 @@ class HandState:
     pan: int
     tilt: int
     fist: bool
-
 
 class OpenCVCamera:
     def __init__(self, index: int, width: int, height: int) -> None:
@@ -99,28 +87,18 @@ class OpenCVCamera:
     def close(self) -> None:
         self.cap.release()
 
-
 def ensure_hand_landmarker_model(model_path: Path, model_url: str) -> Path:
-    """Download the MediaPipe .task model once if needed."""
     model_path = model_path.expanduser().resolve()
     if model_path.exists() and model_path.stat().st_size > 0:
         return model_path
 
     model_path.parent.mkdir(parents=True, exist_ok=True)
     print(f"Hand Landmarker model not found. Downloading to: {model_path}")
-    print("This is needed only once.")
     try:
         urllib.request.urlretrieve(model_url, model_path)
     except Exception as exc:
-        raise RuntimeError(
-            "Could not download the MediaPipe Hand Landmarker model. "
-            f"Download it manually from {model_url} and save it as {model_path}"
-        ) from exc
-
-    if not model_path.exists() or model_path.stat().st_size == 0:
-        raise RuntimeError(f"Model download failed: {model_path}")
+        raise RuntimeError("Could not download the MediaPipe Hand Landmarker model.") from exc
     return model_path
-
 
 def create_hand_landmarker(args: argparse.Namespace):
     model_path = ensure_hand_landmarker_model(Path(args.model_path), args.model_url)
@@ -135,52 +113,31 @@ def create_hand_landmarker(args: argparse.Namespace):
     )
     return mp_vision.HandLandmarker.create_from_options(options)
 
-
 def estimate_palm_center(landmarks: Sequence[object], width: int, height: int) -> Tuple[int, int]:
     palm_ids = (0, 5, 9, 13, 17)
     xs = [landmarks[i].x * width for i in palm_ids]
     ys = [landmarks[i].y * height for i in palm_ids]
     return int(sum(xs) / len(xs)), int(sum(ys) / len(ys))
 
-
 def is_closed_fist(landmarks: Sequence[object]) -> bool:
     tips = (8, 12, 16, 20)
     pips = (6, 10, 14, 18)
     bent = 0
     for tip, pip in zip(tips, pips):
-        # In image coordinates, y is larger when lower in the image.
         if landmarks[tip].y > landmarks[pip].y:
             bent += 1
     return bent >= 3
 
-
-def hand_to_speed(
-    hand_x: int,
-    hand_y: int,
-    frame_w: int,
-    frame_h: int,
-    args: argparse.Namespace,
-    fist: bool,
-) -> HandState:
+def hand_to_speed(hand_x: int, hand_y: int, frame_w: int, frame_h: int, args: argparse.Namespace, fist: bool) -> HandState:
     cx, cy = frame_w // 2, frame_h // 2
     dx, dy = hand_x - cx, hand_y - cy
 
     if fist:
         return HandState(hand_x, hand_y, dx, dy, 0, 0, True)
 
-    if abs(dx) < args.deadzone_px:
-        pan = 0
-    else:
-        pan = int(clamp((dx / (frame_w / 2)) * args.max_pan_speed * args.gain, -args.max_pan_speed, args.max_pan_speed))
-
-    if abs(dy) < args.deadzone_px:
-        tilt = 0
-    else:
-        # Hand above center should tilt up. Image y grows downward, hence minus.
-        tilt = int(clamp((-dy / (frame_h / 2)) * args.max_tilt_speed * args.gain, -args.max_tilt_speed, args.max_tilt_speed))
-
+    pan = 0 if abs(dx) < args.deadzone_px else int(clamp((dx / (frame_w / 2)) * args.max_pan_speed * args.gain, -args.max_pan_speed, args.max_pan_speed))
+    tilt = 0 if abs(dy) < args.deadzone_px else int(clamp((-dy / (frame_h / 2)) * args.max_tilt_speed * args.gain, -args.max_tilt_speed, args.max_tilt_speed))
     return HandState(hand_x, hand_y, dx, dy, pan, tilt, False)
-
 
 def draw_hand_landmarks(frame, landmarks: Sequence[object]) -> None:
     h, w = frame.shape[:2]
@@ -195,7 +152,6 @@ def draw_hand_landmarks(frame, landmarks: Sequence[object]) -> None:
     for i, point in enumerate(points):
         radius = 5 if i in (0, 4, 8, 12, 16, 20) else 3
         cv2.circle(frame, point, radius, (0, 255, 255), -1)
-
 
 def draw_overlay(frame, state: Optional[HandState], last_command: str, mirror: bool) -> None:
     h, w = frame.shape[:2]
@@ -212,33 +168,85 @@ def draw_overlay(frame, state: Optional[HandState], last_command: str, mirror: b
         cv2.circle(frame, (state.x, state.y), 12, color, -1)
         cv2.line(frame, (cx, cy), (state.x, state.y), (0, 255, 255), 2)
         cv2.putText(frame, label, (12, 32), cv2.FONT_HERSHEY_SIMPLEX, 0.9, color, 2)
-        cv2.putText(
-            frame,
-            f"dx={state.dx} dy={state.dy} M,{state.pan},{state.tilt}",
-            (12, 62),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.65,
-            (230, 230, 230),
-            2,
-        )
+        cv2.putText(frame, f"dx={state.dx} dy={state.dy} M,{state.pan},{state.tilt}", (12, 62), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (230, 230, 230), 2)
 
-    cv2.putText(
-        frame,
-        f"q quit | mirror={'on' if mirror else 'off'}",
-        (12, h - 42),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.55,
-        (255, 255, 255),
-        2,
-    )
+    cv2.putText(frame, f"q quit | mirror={'on' if mirror else 'off'} | WIN THREAD", (12, h - 42), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
     cv2.putText(frame, last_command[-80:], (12, h - 16), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
 
 
-async def run(args: argparse.Namespace) -> None:
-    sender = DryRunSender() if args.dry_run else PybricksBleSender(args.hub_name, args.scan_timeout)
-    if hasattr(sender, "print_sends"):
-        sender.print_sends = args.print_sends
-    await sender.connect()
+# =====================================================================
+# BACKGROUND BLE THREAD (Consumer)
+# =====================================================================
+def ble_worker(args: argparse.Namespace, cmd_queue: queue.Queue, stop_event: threading.Event):
+    """Background thread that runs the asyncio loop for Bluetooth communication."""
+    async def _ble_loop():
+        sender = DryRunSender() if args.dry_run else PybricksBleSender(args.hub_name, args.scan_timeout)
+        if hasattr(sender, "print_sends"):
+            sender.print_sends = args.print_sends
+            
+        try:
+            print("[BLE Thread] Connecting to Hub...")
+            await sender.connect()
+        except Exception as exc:
+            print(f"[BLE Thread] Connection failed: {exc}")
+            stop_event.set()
+            return
+
+        while not stop_event.is_set():
+            try:
+                # 큐에 쌓인 이전 명령어들을 모두 비우고 가장 최신 명령만 가져옵니다.
+                # (단, STOP 명령은 즉시 중단해야 하므로 유지)
+                cmd = cmd_queue.get(timeout=0.05)
+                while not cmd_queue.empty():
+                    next_cmd = cmd_queue.get_nowait()
+                    if next_cmd == "STOP" or cmd == "STOP":
+                        cmd = "STOP"
+                    else:
+                        # 최신 명령어로 덮어씌웁니다 (fire latch가 유실되지 않도록 체크)
+                        # cmd가 M,pan,tilt,1 처럼 발사(fire) 명령인 경우, next_cmd가 0이더라도 발사 명령은 유지하거나 병합할 수 있습니다.
+                        if "M," in cmd and "M," in next_cmd:
+                            parts_cmd = cmd.split(",")
+                            parts_next = next_cmd.split(",")
+                            # 만약 이전 명령이나 새 명령 중 하나라도 발사(fire=1) 신호가 있으면 유지
+                            fire_status = "1" if (parts_cmd[3] == "1" or parts_next[3] == "1") else "0"
+                            cmd = f"M,{parts_next[1]},{parts_next[2]},{fire_status}"
+                        else:
+                            cmd = next_cmd
+                
+                if cmd == "STOP":
+                    await sender.send("STOP", timeout=0.2)
+                    break
+                else:
+                    await sender.send(cmd)
+            except queue.Empty:
+                pass
+            
+            # Hub가 정지했는지 경고 체크
+            if hasattr(sender, "maybe_warn_stale"):
+                sender.maybe_warn_stale()
+                
+            await asyncio.sleep(0.01)
+
+        print("[BLE Thread] Cleaning up...")
+        with contextlib.suppress(Exception):
+            await sender.send("STOP", timeout=0.2)
+        await sender.close()
+
+    # 스레드 전용 비동기 루프 실행
+    with contextlib.suppress(asyncio.CancelledError):
+        asyncio.run(_ble_loop())
+
+
+# =====================================================================
+# MAIN CAMERA THREAD (Producer)
+# =====================================================================
+def run_camera(args: argparse.Namespace) -> None:
+    cmd_queue = queue.Queue()
+    stop_event = threading.Event()
+    
+    # 백그라운드 블루투스 통신 스레드 시작
+    ble_thread = threading.Thread(target=ble_worker, args=(args, cmd_queue, stop_event), daemon=True)
+    ble_thread.start()
 
     camera = OpenCVCamera(args.camera, args.width, args.height)
     detector = create_hand_landmarker(args)
@@ -248,11 +256,15 @@ async def run(args: argparse.Namespace) -> None:
     last_command = "ready"
     no_hand_since = time.time()
     last_timestamp_ms = 0
-    prev_fist = False     # for edge detection: send fire=1 only on open→fist transition
-    pending_fire = False  # latch: holds fire=1 until next send interval
+    prev_fist = False     
+    pending_fire = False  
+
+    print("=====================================================")
+    print(" Threaded Controller Started (macOS/Windows)")
+    print("=====================================================")
 
     try:
-        while True:
+        while not stop_event.is_set():
             frame = camera.read()
             if frame is None:
                 print("Camera frame read failed.")
@@ -282,16 +294,15 @@ async def run(args: argparse.Namespace) -> None:
                 dx = hand_x - cx
                 dy = hand_y - cy
                 fist = is_closed_fist(landmarks)
-                # pan_err / tilt_err clamped to [-100, 100]
+                
                 pan_err  = int(clamp(dx, -100, 100))
                 tilt_err = int(clamp(dy, -100, 100))
-                # latch fire on open→fist transition; consumed at send time
+                
                 if fist and not prev_fist:
                     pending_fire = True
                 prev_fist = fist
                 state = HandState(hand_x, hand_y, dx, dy, pan_err, tilt_err, fist)
             else:
-                # no hand: send zero error, no fire
                 pan_err, tilt_err = 0, 0
                 prev_fist = False
 
@@ -304,32 +315,29 @@ async def run(args: argparse.Namespace) -> None:
                 else:
                     command = "M,0,0,0"
                 if result.hand_landmarks or now - no_hand_since > args.no_hand_stop_delay:
-                    await sender.send(command)
+                    # 블루투스 스레드로 명령 전달
+                    cmd_queue.put(command)
                     last_command = command
                     last_send_time = now
-
-            # Hub가 침묵하면(프로그램 멈춤) 사용자에게 알림
-            if hasattr(sender, "maybe_warn_stale"):
-                sender.maybe_warn_stale()
 
             draw_overlay(frame, state, last_command, args.mirror)
             cv2.imshow("Gesture BT Controller", frame)
             key = cv2.waitKey(1) & 0xFF
 
             if key == ord("q"):
-                await sender.send("STOP")
+                cmd_queue.put("STOP")
+                stop_event.set()
                 break
 
-            await asyncio.sleep(0)
-
     finally:
-        with contextlib.suppress(Exception):
-            await sender.send("STOP", timeout=0.2)
+        stop_event.set()
         with contextlib.suppress(Exception):
             detector.close()
         camera.close()
         cv2.destroyAllWindows()
-        await sender.close()
+        print("[Main] Waiting for BLE thread to finish...")
+        ble_thread.join(timeout=1.0)
+        print("[Main] Exited cleanly.")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -341,8 +349,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--camera", type=int, default=0, help="OpenCV camera index. Use 0 for most webcams.")
     p.add_argument("--width", type=int, default=640)
     p.add_argument("--height", type=int, default=480)
-    p.add_argument("--mirror", action="store_true", default=True)
-    p.add_argument("--no-mirror", action="store_false", dest="mirror")
+    p.add_argument("--mirror", action="store_true", default=True, help="Mirror the camera image.")
+    p.add_argument("--no-mirror", action="store_false", dest="mirror", help="Do not mirror the camera image.")
     p.add_argument("--deadzone-px", type=int, default=28)
     p.add_argument("--gain", type=float, default=1.0)
     p.add_argument("--max-pan-speed", type=int, default=70)
@@ -352,6 +360,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--min-detection-confidence", type=float, default=0.65)
     p.add_argument("--min-presence-confidence", type=float, default=0.65)
     p.add_argument("--min-tracking-confidence", type=float, default=0.65)
+    # Changed default model path resolution since the file is in the same dir as the original script
     p.add_argument("--model-path", default=str(DEFAULT_MODEL_PATH), help="Path to hand_landmarker.task model file.")
     p.add_argument("--model-url", default=DEFAULT_MODEL_URL, help="URL used to download the hand landmarker model if missing.")
     return p
@@ -359,8 +368,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main() -> None:
     args = build_parser().parse_args()
-    with contextlib.suppress(asyncio.CancelledError):
-        asyncio.run(run(args))
+    run_camera(args)
 
 
 if __name__ == "__main__":

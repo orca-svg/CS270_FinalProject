@@ -1,11 +1,19 @@
-"""Camera-based balloon interception controller for the Team5 Pybricks Hub.
+#!/usr/bin/env python3
+"""Camera-based balloon interception controller for LEGO SPIKE Prime (threaded, cross-platform).
 
-This is the project runner, not a manual BLE test. It detects a red target,
-predicts its future position, maps that point to pan/tilt command values, and
-sends the 4-byte Pybricks protocol through the fixed BLE sender.
+Canonical interceptor. Runs the asyncio Bleak loop in a background thread while
+keeping the OpenCV GUI in the main thread. This layout is required on macOS (the
+GUI event loop must own the main thread) and also avoids COM threading conflicts
+on Windows, so the same file runs on both. The legacy single-thread / center-gated
+version is kept under gesture_bt/legacy/ for reference.
 
-Run:
-    python -u balloon_intercept.py --hub-name Team5
+Detection: HSV red blob -> 3D depth from bounding-box size -> drag+gravity lead-shot
+simulation -> re-projected aim point. The camera is fixed, so the turret aims at the
+target's absolute pan/tilt angle wherever it is in the frame, and fires once the
+target has been continuously detected for ~0.4 s (no frame-center gate).
+
+Run (same on macOS and Windows):
+    python -u balloon_intercept.py --hub-name Team5 --print-sends
 """
 
 from __future__ import annotations
@@ -16,6 +24,8 @@ import contextlib
 import csv
 import re
 import time
+import threading
+import queue
 from pathlib import Path
 
 try:
@@ -24,16 +34,16 @@ try:
 except ModuleNotFoundError as exc:
     raise SystemExit("Missing package. Install with: python -m pip install opencv-python numpy bleak") from exc
 
-from pybricks_ble import PybricksBleSender
+from pybricks_ble import DEFAULT_HUB_NAME, DryRunSender, PybricksBleSender, clamp
 
 
 PAN_MAX_DEG = 35
 TILT_MIN_DEG = 0
-TILT_MAX_DEG = 80
+TILT_MAX_DEG = 120.0
 
 FLIGHT_TIME = 0.4
-SMOOTHING = 0.3
-ACCEL_SMOOTHING = 0.05
+SMOOTHING = 0.6
+ACCEL_SMOOTHING = 0.3
 FIRE_PX = 20
 FIRE_CONFIRM_FRAMES = 2
 TARGET_LOST_REARM = 0.5
@@ -48,8 +58,6 @@ LOCKED = "LOCKED"
 FIRED_FOR_TARGET = "FIRED_FOR_TARGET"
 REARM_WAIT = "REARM_WAIT"
 
-
-# Matches the Hub "SHOT f=<pan_angle> d=<tilt_angle>" report emitted at fire.
 SHOT_RE = re.compile(r"SHOT\s+f=(-?\d+)\s+d=(-?\d+)")
 
 
@@ -75,15 +83,6 @@ def nonnegative_float(text: str) -> float:
 
 
 class FireDatasetLogger:
-    """Join the Mac-side aim context with the Hub-reported D/F motor angles.
-
-    The Mac calls ``mark_fire`` when it sends a fire command, stashing the
-    current target/command context. When the Hub reports the actual pan(F) and
-    tilt(D) motor angles via a "SHOT f=.. d=.." line, ``on_hub_line`` pairs them
-    with the stashed context and appends one CSV row. The CSV is consumable by
-    calibrate_angle_regression.py (it reads x,y,pan_angle,tilt_angle).
-    """
-
     FIELDS = (
         "timestamp",
         "x",
@@ -132,7 +131,7 @@ class FireDatasetLogger:
                     pan_angle,
                     tilt_angle,
                 ]
-            )
+              )
         self.count += 1
         print(
             f"[DATASET] sample {self.count}: x={ctx['x']} y={ctx['y']} "
@@ -141,12 +140,14 @@ class FireDatasetLogger:
 
 
 def pixel_to_motor_vals(px: int, py: int, frame_w: int, frame_h: int) -> tuple[int, int]:
-    pan_deg = (px - frame_w / 2) / (frame_w / 2) * PAN_MAX_DEG
+    pan_deg = (px - frame_w / 2) / (frame_w / 2) * PAN_MAX_DEG * 1.1
     pan_deg = max(-PAN_MAX_DEG, min(PAN_MAX_DEG, pan_deg))
     pan_val = int(pan_deg / PAN_MAX_DEG * 100)
 
     tilt_frac = 1.0 - py / frame_h
-    tilt_deg = TILT_MIN_DEG + tilt_frac * (TILT_MAX_DEG - TILT_MIN_DEG)
+    # 위로 올라갈수록(tilt_frac이 1.0에 가까워질수록) 비율을 점진적으로 가중 보정 (1.25승 적용)
+    tilt_frac_warped = tilt_frac ** 1.25
+    tilt_deg = TILT_MIN_DEG + tilt_frac_warped * (TILT_MAX_DEG - TILT_MIN_DEG)
     tilt_deg = max(TILT_MIN_DEG, min(TILT_MAX_DEG, tilt_deg))
     tilt_val = int((tilt_deg - TILT_MIN_DEG) / (TILT_MAX_DEG - TILT_MIN_DEG) * 200 - 100)
 
@@ -180,75 +181,194 @@ def make_fire_context(
     }
 
 
-async def run_shooter(args: argparse.Namespace) -> None:
-    sender = PybricksBleSender(
-        args.hub_name,
-        scan_timeout=args.scan_timeout,
-        connect_timeout=args.connect_timeout,
-        connect_attempts=args.connect_attempts,
-        reconnect=not args.no_reconnect,
-        stale_timeout=args.stale_timeout,
-        auto_start=not args.no_auto_start,
-        allow_open_loop=False,
-    )
-    sender.print_sends = args.print_sends
-    sender.debug_rx = args.debug_rx
+# =====================================================================
+# BACKGROUND BLE THREAD (Consumer)
+# =====================================================================
+def ble_worker(args: argparse.Namespace, cmd_queue: queue.Queue, stop_event: threading.Event, logger: FireDatasetLogger | None, ready_event: threading.Event):
+    """Background thread that runs the asyncio loop for Bluetooth communication."""
+    async def _ble_loop():
+        sender = DryRunSender() if args.dry_run else PybricksBleSender(
+            args.hub_name,
+            scan_timeout=args.scan_timeout,
+            connect_timeout=args.connect_timeout,
+            connect_attempts=args.connect_attempts,
+            reconnect=not args.no_reconnect,
+            stale_timeout=args.stale_timeout,
+            auto_start=not args.no_auto_start,
+            allow_open_loop=False,
+        )
+        sender.print_sends = args.print_sends
+        sender.debug_rx = args.debug_rx
+        
+        if logger is not None:
+            sender.line_handler = logger.on_hub_line
+            
+        try:
+            print("[BLE Thread] Connecting to Hub...")
+            await sender.connect()
+            if not await sender.wait_until_ready(timeout=args.ready_timeout):
+                print("[BLE Thread] Hub rdy not received.")
+                stop_event.set()
+                return
+            ready_event.set()
+        except Exception as exc:
+            print(f"[BLE Thread] Connection failed: {exc}")
+            stop_event.set()
+            return
 
+        while not stop_event.is_set():
+            # Check if connection was lost or program state changed
+            # Map the recovery generation for the main loop to read if needed
+            nonlocal_recovery_gen = sender.recovery_generation
+            
+            try:
+                # 큐에 쌓인 이전 명령어들을 모두 비우고 가장 최신 명령만 가져옵니다.
+                # (단, M,...1 처럼 fire=1 신호가 큐 중간에 있었거나, STOP 명령이 들어오면 유실을 방지합니다)
+                cmd = cmd_queue.get(timeout=0.05)
+                while not cmd_queue.empty():
+                    next_cmd = cmd_queue.get_nowait()
+                    if next_cmd == "STOP" or cmd == "STOP":
+                        cmd = "STOP"
+                    else:
+                        if "M," in cmd and "M," in next_cmd:
+                            parts_cmd = cmd.split(",")
+                            parts_next = next_cmd.split(",")
+                            # 이전이나 현재 명령어 중 하나라도 발사 신호(1)가 있으면 강제로 유지
+                            fire_status = "1" if (parts_cmd[3] == "1" or parts_next[3] == "1") else "0"
+                            cmd = f"M,{parts_next[1]},{parts_next[2]},{fire_status}"
+                        else:
+                            cmd = next_cmd
+                
+                # Check for STOP program
+                if cmd == "STOP":
+                    await sender.send(f"M,{args.home_pan},{args.home_tilt},0", timeout=0.5)
+                    break
+                
+                # If we have a pending fire cmd but the hub program is stopped, drop the fire
+                if ",1" in cmd and getattr(sender, "_program_running", None) is False:
+                    # Strip fire
+                    parts = cmd.split(",")
+                    cmd = f"M,{parts[1]},{parts[2]},0"
+
+                # Send command
+                sent = await sender.send(cmd, timeout=args.send_timeout)
+                
+                # If this was a fire command and it was successfully sent
+                if ",1" in cmd and sent and logger is not None:
+                    # This tells the main thread we successfully fired, 
+                    # but since the logger context is filled in the main thread, 
+                    # we will handle dataset logging matching inside line_handler (on_hub_line).
+                    pass
+                    
+            except queue.Empty:
+                pass
+            
+            if hasattr(sender, "maybe_warn_stale"):
+                sender.maybe_warn_stale()
+                
+            await asyncio.sleep(0.01)
+
+        print("[BLE Thread] Cleaning up...")
+        if getattr(sender, "connected", False):
+            with contextlib.suppress(Exception):
+                await sender.send(f"M,{args.home_pan},{args.home_tilt},0", timeout=0.5)
+        await sender.close(send_stop=not args.keep_hub_running)
+        print("[BLE Thread] Exited.")
+
+    # 스레드 전용 비동기 루프 실행
+    with contextlib.suppress(asyncio.CancelledError):
+        asyncio.run(_ble_loop())
+
+
+# =====================================================================
+# MAIN CAMERA THREAD (Producer)
+# =====================================================================
+def run_camera(args: argparse.Namespace) -> None:
     logger = None
     if not args.no_dataset:
         logger = FireDatasetLogger(Path(args.dataset))
-        sender.line_handler = logger.on_hub_line
-        print(f"[DATASET] logging fire samples to {logger.path}")
+        print(f"[DATASET] Logging fire samples to {logger.path}")
 
-    cap = None
+    cmd_queue = queue.Queue()
+    stop_event = threading.Event()
+    ready_event = threading.Event()
+    
+    # 백그라운드 블루투스 통신 스레드 시작
+    ble_thread = threading.Thread(
+        target=ble_worker, 
+        args=(args, cmd_queue, stop_event, logger, ready_event), 
+        daemon=True
+    )
+    ble_thread.start()
+
+    print("[Main] Waiting for BLE Thread to connect and ready...")
+    # Wait for ready_event or stop_event
+    while not ready_event.is_set() and not stop_event.is_set():
+        time.sleep(0.1)
+        
+    if stop_event.is_set():
+        print("[Main] BLE Thread failed to initialize. Exiting.")
+        return
+
+    cap = cv2.VideoCapture(args.camera)
+    if not cap.isOpened():
+        stop_event.set()
+        raise SystemExit(
+            f"Could not open camera index {args.camera}. On macOS, allow camera access."
+        )
+
+    frame_w = args.width
+    frame_h = args.height
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, frame_w)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, frame_h)
+    center_x = frame_w // 2
+    center_y = frame_h // 2
+
+    cv2.namedWindow("Balloon Intercept", cv2.WINDOW_NORMAL)
+
+    prev_x = None
+    prev_y = None
+    prev_X, prev_Y, prev_Z = None, None, None
+    prev_time = time.time()
+    vx_smooth = 0.0
+    vy_smooth = 0.0
+    vz_smooth = 0.0
+    prev_vy = 0.0
+    ay_smooth = 0.0
+    last_send_time = 0.0
+    last_home_send_time = 0.0
+    last_aim_command: str | None = None
+    fire_state = TRACKING
+    fire_confirm_count = 0
+    target_lost_since: float | None = None
+    fire_pending = False
+    pending_fire_context: dict | None = None
+    target_first_seen_time: float | None = None
+
+    print("=====================================================")
+    print(" Threaded Interceptor Started (macOS/Windows)")
+    print("=====================================================")
+
     try:
-        await sender.connect()
-        if not await sender.wait_until_ready(timeout=args.ready_timeout):
-            raise SystemExit("Hub rdy not received. Check Hub power and saved Pybricks program.")
-
-        cap = cv2.VideoCapture(args.camera)
-        if not cap.isOpened():
-            raise SystemExit(
-                f"Could not open camera index {args.camera}. On macOS, allow camera access for "
-                "the terminal app running this script in System Settings > Privacy & Security > Camera."
-            )
-
-        frame_w = args.width
-        frame_h = args.height
-        cap.set(cv2.CAP_PROP_FRAME_WIDTH, frame_w)
-        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, frame_h)
-        center_x = frame_w // 2
-        center_y = frame_h // 2
-
-        prev_x = None
-        prev_y = None
-        prev_time = time.time()
-        vx_smooth = 0.0
-        vy_smooth = 0.0
-        prev_vy = 0.0
-        ay_smooth = 0.0
-        last_send_time = 0.0
-        last_home_send_time = 0.0
-        last_seen_recovery_generation = sender.recovery_generation
-        replay_until = 0.0
-        last_aim_command: str | None = None
-        fire_state = TRACKING
-        fire_confirm_count = 0
-        target_lost_since: float | None = None
-        fire_pending = False
-        pending_fire_context: dict | None = None
-
-        print("[RUN] Balloon interception started. Press q in the camera window to quit.")
-
-        while True:
+        while not stop_event.is_set():
             ret, frame = cap.read()
             if not ret:
+                print("Camera frame read failed.")
                 break
-            frame = cv2.flip(frame, 1)
+            if args.mirror:
+                frame = cv2.flip(frame, 1)
+
+            # 풍선 바운딩 박스 크기로부터 3D 거리(Z) 및 X, Y 물리 좌표 추정
+            # balloon_tracker_offline.py의 3D 캘리브레이션 물리 상수들을 그대로 차용
+            OBJECT_SIZE_CM = 20.0
+            FOCAL_LENGTH = 550.0
+            DRAG_K = 1.5         # 공기저항 계수
+            GRAVITY_CM_S2 = 250.0 # 부력 상쇄 유효 중력가속도 (cm/s^2)
 
             contours, _ = cv2.findContours(red_mask(frame), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
             target_x = None
             target_y = None
+            X_cm, Y_cm, Z_cm = None, None, None
             predict_x = None
             predict_y = None
             fire_trigger = 0
@@ -263,6 +383,13 @@ async def run_shooter(args: argparse.Namespace) -> None:
                     target_y = y + h // 2
                     cv2.rectangle(frame, (x, y), (x + w, y + h), (0, 255, 0), 2)
                     cv2.circle(frame, (target_x, target_y), 5, (0, 255, 0), -1)
+                    
+                    # 3D Depth (Z) 추정
+                    pixel_size = max(w, h)
+                    Z_cm = (OBJECT_SIZE_CM * FOCAL_LENGTH) / pixel_size if pixel_size > 0 else 300.0
+                    # 3D X, Y 물리적 위치 (cm) 변환 (y좌표는 이미지 상하 반전 고려하여 마이너스)
+                    X_cm = ((target_x - center_x) * Z_cm) / FOCAL_LENGTH
+                    Y_cm = -((target_y - center_y) * Z_cm) / FOCAL_LENGTH
 
             current_time = time.time()
             dt = current_time - prev_time
@@ -272,74 +399,121 @@ async def run_shooter(args: argparse.Namespace) -> None:
                     fire_state = FIRED_FOR_TARGET
                 target_lost_since = None
 
-                if prev_x is not None and dt > 0:
-                    vx_raw = (target_x - prev_x) / dt
-                    vy_raw = (target_y - prev_y) / dt
+                if target_first_seen_time is None:
+                    target_first_seen_time = current_time
+
+                # 3D 속도 미분 및 필터링
+                if prev_X is not None and dt > 0:
+                    vx_raw = (X_cm - prev_X) / dt
+                    vy_raw = (Y_cm - prev_Y) / dt
+                    vz_raw = (Z_cm - prev_Z) / dt
                     vx_smooth = SMOOTHING * vx_raw + (1 - SMOOTHING) * vx_smooth
                     vy_smooth = SMOOTHING * vy_raw + (1 - SMOOTHING) * vy_smooth
-                    ay_raw = (vy_smooth - prev_vy) / dt
-                    ay_smooth = ACCEL_SMOOTHING * ay_raw + (1 - ACCEL_SMOOTHING) * ay_smooth
+                    vz_smooth = SMOOTHING * vz_raw + (1 - SMOOTHING) * vz_smooth
 
-                predict_x = int(target_x + vx_smooth * args.flight_time)
-                predict_y = int(target_y + vy_smooth * args.flight_time + 0.5 * ay_smooth * (args.flight_time**2))
+                # 풍선 거리 Z_cm에 따른 동적 비행시간 매핑 (탄속을 약 600cm/s로 추정)
+                # 거리가 멀어질수록 비행시간이 늘어나며, 최소 0.15초 ~ 최대 0.8초 한계 제한
+                current_flight_time = (Z_cm / 600.0) + 0.1
+                current_flight_time = max(0.15, min(0.8, current_flight_time))
+
+                # 3D 물리 공간상에서 공기저항 및 중력이 결합된 다단 시뮬레이션
+                sim_X, sim_Y, sim_Z = X_cm, Y_cm, Z_cm
+                sim_vx, sim_vy, sim_vz = vx_smooth, vy_smooth, vz_smooth
+
+                sim_steps = 10
+                sim_dt = current_flight_time / sim_steps
+
+                for _ in range(sim_steps):
+                    # 공기 저항력 (a = -k * v)
+                    ax = -DRAG_K * sim_vx
+                    # 부력이 반영된 중력가속도 + Y축 공기 저항력
+                    ay = -DRAG_K * sim_vy - GRAVITY_CM_S2
+                    az = -DRAG_K * sim_vz
+                    
+                    # 3D 위치 및 속도 전진 오일러 갱신
+                    sim_X += sim_vx * sim_dt
+                    sim_Y += sim_vy * sim_dt
+                    sim_Z += sim_vz * sim_dt
+                    sim_vx += ax * sim_dt
+                    sim_vy += ay * sim_dt
+                    sim_vz += az * sim_dt
+
+                # 예측된 3D 궤적 지점을 다시 2D 픽셀 좌표계로 역투사 (Projection)
+                if sim_Z > 0:
+                    predict_x = int((sim_X * FOCAL_LENGTH) / sim_Z + center_x)
+                    predict_y = int((-sim_Y * FOCAL_LENGTH) / sim_Z + center_y)
+                else:
+                    predict_x, predict_y = target_x, target_y
+
                 predict_x = max(0, min(frame_w, predict_x))
                 predict_y = max(0, min(frame_h, predict_y))
 
                 cv2.line(frame, (target_x, target_y), (predict_x, predict_y), (0, 255, 255), 2)
                 cv2.circle(frame, (predict_x, predict_y), 10, (0, 0, 255), 2)
-                cv2.putText(frame, f"VY:{int(vy_smooth)} AY:{int(ay_smooth)}", (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 0), 2)
+                cv2.putText(frame, f"Depth: {int(Z_cm)}cm  EstT: {current_flight_time:.2f}s  VY:{int(vy_smooth)}", (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 0), 2)
 
                 pan_val, tilt_val = pixel_to_motor_vals(predict_x, predict_y, frame_w, frame_h)
                 last_aim_command = f"M,{pan_val},{tilt_val},0"
 
-                in_fire_window = abs(predict_x - center_x) < args.fire_px and abs(predict_y - center_y) < args.fire_px
+                # 풍선이 인식된 후 0.4초가 흘렀는지 체크
+                detected_duration = current_time - target_first_seen_time
                 if fire_state in (TRACKING, LOCKED):
-                    if in_fire_window:
-                        fire_confirm_count += 1
+                    if detected_duration >= 0.4:
                         fire_state = LOCKED
-                        if fire_confirm_count >= args.fire_confirm_frames:
-                            if not args.no_fire:
-                                fire_pending = True
-                                pending_fire_context = make_fire_context(
-                                    current_time,
-                                    target_x,
-                                    target_y,
-                                    predict_x,
-                                    predict_y,
-                                    pan_val,
-                                    tilt_val,
+                        if not args.no_fire:
+                            fire_pending = True
+                            pending_fire_context = make_fire_context(
+                                current_time,
+                                target_x,
+                                target_y,
+                                predict_x,
+                                predict_y,
+                                pan_val,
+                                tilt_val,
+                            )
+                            if logger is not None:
+                                logger.mark_fire(pending_fire_context)
+                            # Mac-side aim log at the moment a shot is committed.
+                            # The Hub-reported encoder angles arrive later on the
+                            # [DATASET] line; this shows the commanded aim in deg.
+                            pan_deg = pan_val / 100.0 * PAN_MAX_DEG
+                            tilt_deg = (tilt_val + 100) / 200.0 * (TILT_MAX_DEG - TILT_MIN_DEG) + TILT_MIN_DEG
+                            print(
+                                "[FIRE] target=({},{}) predict=({},{}) "
+                                "aim pan={:+.1f}deg tilt={:.1f}deg "
+                                "(pan_val={} tilt_val={})".format(
+                                    target_x, target_y, predict_x, predict_y,
+                                    pan_deg, tilt_deg, pan_val, tilt_val,
                                 )
-                                fire_state = FIRED_FOR_TARGET
-                            cv2.putText(frame, "FIRE", (20, 80), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 0, 255), 3)
+                            )
+                            fire_state = FIRED_FOR_TARGET
+                        cv2.putText(frame, "FIRE", (20, 80), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 0, 255), 3)
                     else:
-                        fire_confirm_count = 0
                         fire_state = TRACKING
-                elif fire_state == FIRED_FOR_TARGET:
-                    fire_confirm_count = 0
-                    fire_trigger = 0
-                    if in_fire_window:
-                        cv2.putText(frame, "FIRED", (20, 80), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 0, 255), 3)
-
-                if in_fire_window and fire_state == LOCKED:
-                    cv2.putText(frame, "FIRE", (20, 80), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 0, 255), 3)
+                        # 화면에 남은 시간 피드백 표시
+                        cv2.putText(frame, f"LOCKING: {0.4 - detected_duration:.2f}s", (20, 80), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 255), 2)
+                elif fire_state == FIRED_FOR_TARGET or fire_state == REARM_WAIT:
+                    # 한번 쏘았으면 풍선을 계속 인식하고 있는 동안(세션이 끊기지 않는 동안) 추가 격발 방지
+                    cv2.putText(frame, "FIRED", (20, 80), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 3)
 
                 prev_x = target_x
                 prev_y = target_y
-                prev_vy = vy_smooth
+                prev_X, prev_Y, prev_Z = X_cm, Y_cm, Z_cm
             else:
+                target_first_seen_time = None  # 풍선을 완전히 놓치면 세션 종료 및 시간 초기화
                 prev_x = None
                 prev_y = None
-                vx_smooth = 0.0
-                vy_smooth = 0.0
-                prev_vy = 0.0
-                ay_smooth = 0.0
+                prev_X, prev_Y, prev_Z = None, None, None
+                vx_smooth, vy_smooth, vz_smooth = 0.0, 0.0, 0.0
                 fire_confirm_count = 0
                 fire_pending = False
                 pending_fire_context = None
                 if fire_state == FIRED_FOR_TARGET:
+                    # 발사 완료 후 대기 상태로 전환
                     fire_state = REARM_WAIT
                     target_lost_since = current_time
                 elif fire_state == REARM_WAIT and target_lost_since is not None:
+                    # 표적이 사라진 상태가 일정 시간(args.target_lost_rearm) 지속되면 재준비 완료(TRACKING)
                     if current_time - target_lost_since >= args.target_lost_rearm:
                         fire_state = TRACKING
                         target_lost_since = None
@@ -348,57 +522,49 @@ async def run_shooter(args: argparse.Namespace) -> None:
 
             prev_time = current_time
 
-            if sender.recovery_generation != last_seen_recovery_generation:
-                last_seen_recovery_generation = sender.recovery_generation
-                replay_until = current_time + args.post_recovery_replay
-                fire_pending = False
-                pending_fire_context = None
-                print("[RUN] BLE/Hub recovered; replaying latest aim command briefly.")
-
             cv2.line(frame, (center_x - 20, center_y), (center_x + 20, center_y), (255, 255, 255), 2)
             cv2.line(frame, (center_x, center_y - 20), (center_x, center_y + 20), (255, 255, 255), 2)
 
+            # Send command queue update
             if fire_pending or current_time - last_send_time >= args.send_interval:
                 command_fire = 1 if fire_pending else fire_trigger
                 command = f"M,{pan_val},{tilt_val},{command_fire}"
-                if command_fire == 1 and getattr(sender, "_program_running", None) is False:
-                    command = f"M,{pan_val},{tilt_val},0"
-                    command_fire = 0
-                    fire_pending = False
-                    pending_fire_context = None
-                if current_time < replay_until and last_aim_command is not None:
-                    command = last_aim_command
-                    command_fire = 0
+                
                 if target_x is None and current_time - last_home_send_time < args.home_send_interval:
                     cv2.imshow("Balloon Intercept", frame)
                     if cv2.waitKey(1) & 0xFF == ord("q"):
+                        cmd_queue.put("STOP")
+                        stop_event.set()
                         break
                     continue
-                sent = await sender.send(command, timeout=args.send_timeout)
+
+                cmd_queue.put(command)
                 last_send_time = current_time
-                if target_x is None and sent:
+                if target_x is None:
                     last_home_send_time = current_time
                 if command_fire == 1:
-                    if sent and logger is not None and pending_fire_context is not None:
-                        logger.mark_fire(pending_fire_context)
+                    # fire request queued, clear local pending flag
                     fire_pending = False
-                    pending_fire_context = None
 
             cv2.imshow("Balloon Intercept", frame)
             if cv2.waitKey(1) & 0xFF == ord("q"):
+                cmd_queue.put("STOP")
+                stop_event.set()
                 break
+
     finally:
-        if getattr(sender, "connected", False):
-            with contextlib.suppress(Exception):
-                await sender.send(f"M,{args.home_pan},{args.home_tilt},0", timeout=0.5)
+        stop_event.set()
         if cap is not None:
             cap.release()
         cv2.destroyAllWindows()
-        await sender.close(send_stop=not args.keep_hub_running)
+        print("[Main] Waiting for BLE thread to finish...")
+        ble_thread.join(timeout=1.5)
+        print("[Main] Exited cleanly.")
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dry-run", action="store_true", help="Do not connect to BLE; print commands only.")
     parser.add_argument("--hub-name", default="Team5")
     parser.add_argument("--scan-timeout", type=float, default=20.0)
     parser.add_argument("--connect-timeout", type=float, default=45.0)
@@ -406,8 +572,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--ready-timeout", type=float, default=30.0)
     parser.add_argument("--stale-timeout", type=float, default=2.0)
     parser.add_argument("--no-reconnect", action="store_true")
-    parser.add_argument("--no-auto-start", action="store_true", help="Disable remote START and require Hub CENTER start.")
-    parser.add_argument("--keep-hub-running", action="store_true", help="Leave the Hub program running after the camera program exits.")
+    parser.add_argument("--no-auto-start", action="store_true")
+    parser.add_argument("--mirror", action="store_true", default=True, help="Mirror the camera image.")
+    parser.add_argument("--no-mirror", action="store_false", dest="mirror", help="Do not mirror the camera image.")
     parser.add_argument("--print-sends", action="store_true")
     parser.add_argument("--debug-rx", action="store_true")
     parser.add_argument("--camera", type=int, default=0)
@@ -422,13 +589,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--home-send-interval", type=float, default=HOME_SEND_INTERVAL)
     parser.add_argument("--send-timeout", type=float, default=2.0)
     parser.add_argument("--post-recovery-replay", type=float, default=POST_RECOVERY_REPLAY_SECONDS)
-    parser.add_argument("--no-fire", action="store_true", help="Track targets but never send fire=1; useful for D/F recovery tests.")
-    parser.add_argument("--home-pan", type=command_value, default=HOME_PAN_VAL, help="Pan value sent when no target is visible, -100..100.")
-    parser.add_argument("--home-tilt", type=command_value, default=HOME_TILT_VAL, help="Tilt value sent when no target is visible, -100..100.")
+    parser.add_argument("--no-fire", action="store_true")
+    parser.add_argument("--home-pan", type=command_value, default=HOME_PAN_VAL)
+    parser.add_argument("--home-tilt", type=command_value, default=HOME_TILT_VAL)
     parser.add_argument(
         "--dataset",
-        default=str(Path(__file__).with_name("aim_dataset.csv")),
-        help="CSV path for fire-time D/F motor angle samples (x,y,pan_angle,tilt_angle).",
+        default=str(Path(__file__).parent / "aim_dataset.csv"),
+        help="CSV path for fire-time D/F motor angle samples.",
     )
     parser.add_argument(
         "--no-dataset",
@@ -439,8 +606,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> None:
-    with contextlib.suppress(asyncio.CancelledError):
-        asyncio.run(run_shooter(build_parser().parse_args()))
+    args = build_parser().parse_args()
+    run_camera(args)
 
 
 if __name__ == "__main__":

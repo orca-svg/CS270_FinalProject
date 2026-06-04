@@ -12,9 +12,12 @@ Mac / laptop  ──Pybricks BLE (GATT c5f50002-…)──►  SPIKE Prime Hub  
 ```
 
 The shared repo is scoped to the Pybricks BLE implementation, its technical
-docs, and reproducible run/test instructions. macOS is the primary platform;
-Windows-threaded variants (`*_win.py`) and no-robot offline tools
-(`*_offline.py`) live alongside the main path for vision/prediction work.
+docs, and reproducible run/test instructions. The canonical scripts are threaded
+and run unchanged on **macOS and Windows** — the Bleak BLE loop runs on a
+background thread while OpenCV owns the main thread (required on macOS, and it
+also avoids COM threading conflicts on Windows). No-robot offline tools
+(`*_offline.py`) live alongside the main path for vision/prediction work;
+superseded single-thread / center-gated builds are kept under `gesture_bt/legacy/`.
 
 ---
 
@@ -46,7 +49,7 @@ Three Mac-side entry points, all sharing `pybricks_ble.py` for BLE:
 |--------|---------|:------------:|
 | **`bt_manual_motor_test.py`** | Verify BLE + motor wiring with no camera. **Run this first.** | ✅ Yes |
 | **`gesture_bt_controller.py`** | Hand-gesture control (MediaPipe): palm aims, fist fires. | ✅ Yes |
-| **`balloon_intercept.py`** | C-RAM demo: red target detection + parabolic lead-shot + auto-fire. | ✅ Yes |
+| **`balloon_intercept.py`** | C-RAM demo: red target detection + 3D drag/gravity lead-shot + fire-at-any-angle. | ✅ Yes |
 
 ```bash
 # 1) Wiring check (robot required)
@@ -63,10 +66,10 @@ python balloon_intercept.py --hub-name "Team5" --print-sends
 > disconnect Pybricks Code/SPIKE App, and let the Mac script auto-start the
 > saved Hub program.
 
-> **Windows / no-robot variants.** On Windows, run `gesture_bt_controller_win.py`
-> or `balloon_intercept_win.py` — they run the Bleak BLE loop on a background
-> thread and keep OpenCV on the main thread to avoid COM threading conflicts. To
-> develop vision/prediction without a robot, `balloon_tracker_offline.py` and
+> **Cross-platform.** The same `gesture_bt_controller.py` and
+> `balloon_intercept.py` run on macOS and Windows — the Bleak BLE loop is on a
+> background thread and OpenCV stays on the main thread. To develop
+> vision/prediction without a robot, `balloon_tracker_offline.py` and
 > `hand_tracker_offline.py` run camera-only with no BLE.
 
 ---
@@ -81,13 +84,14 @@ gesture_bt/
   camera_check.py                    # macOS/OpenCV camera permission check
   hub_angle_reader.py                # Read D/F/C absolute motor angles for home calibration
   calibrate_angle_regression.py      # Fit pixel→pan/tilt angle correction from recorded hits
-  gesture_bt_controller.py           # Hand-gesture controller (macOS / single asyncio loop)
-  gesture_bt_controller_win.py       # Windows variant: Bleak on a background thread, OpenCV on main thread
-  balloon_intercept.py               # HSV detection + parabolic prediction + auto-fire
-  balloon_intercept_win.py           # Windows-threaded variant of balloon_intercept
+  gesture_bt_controller.py           # Hand-gesture controller (threaded BLE, macOS + Windows)
+  balloon_intercept.py               # HSV + 3D drag/gravity lead-shot + fire-at-any-angle (threaded BLE)
   hub_pybricks_gesture_server.py     # Hub-side BLE server + motor state machine
-  hub_pybricks_gesture_server_bak.py # Backup of a previous Hub server build
   requirements_gesture_bt.txt
+  legacy/                            # Superseded builds kept for reference
+    balloon_intercept_centered.py        # Old single-thread, frame-center fire gate, parabolic predictor
+    gesture_bt_controller_centered.py     # Old single-thread hand controller
+    hub_pybricks_gesture_server_bak.py    # Backup of a previous Hub server build
 
 balloon_tracker_offline.py           # No-robot 3D-physics balloon tracker (camera + mouse HSV picker)
 hand_tracker_offline.py              # No-robot MediaPipe hand/gesture tester
@@ -99,10 +103,10 @@ docs/                                # Deep-dive technical docs (EN + ko/)
   ARCHITECTURE.md  PROTOCOL.md  STATE_MACHINES.md  PREDICTION.md
 ```
 
-The macOS scripts (`gesture_bt_controller.py`, `balloon_intercept.py`) fetch the
+The vision scripts (`gesture_bt_controller.py`, `balloon_intercept.py`) fetch the
 MediaPipe hand-landmarker model into `gesture_bt/models/` on first run; that path
 is Git-ignored. A copy is committed at the repo root `models/hand_landmarker.task`
-so the offline tools and Windows-threaded variants can run without the download.
+so the offline tools can run without the download.
 `gesture_bt/aim_dataset.csv` is generated during fire calibration and is
 Git-ignored. Local harness files, virtualenvs, and other side projects are
 ignored too, so the GitHub repo stays focused for teammates, instructors, and
@@ -210,30 +214,71 @@ python gesture_bt_controller.py --hub-name "Team5" --print-sends
 python balloon_intercept.py --hub-name "Team5" --print-sends
 ```
 
-Detects a red target by HSV, predicts a future impact point from smoothed
-velocity + vertical acceleration, and fires automatically with a one-shot per
-target state machine: `TRACKING -> LOCKED -> FIRED_FOR_TARGET -> REARM_WAIT`.
-`fire=1` is sent only after the predicted point stays inside the lock window
-for `--fire-confirm-frames` consecutive frames. After a shot, the same
-continuous target receives aim-only packets until it disappears for
+Detects a red target by HSV, estimates its **3D position** (depth from the
+bounding-box size), runs a short **drag + gravity lead-shot simulation**, and
+re-projects the predicted impact point back to pixels. The camera is **fixed**, so
+`pixel_to_motor_vals` aims the turret at the target's absolute pan/tilt angle
+**wherever it sits in the frame** — it does **not** need to be at frame center.
+One shot per target via `TRACKING -> LOCKED -> FIRED_FOR_TARGET -> REARM_WAIT`:
+`fire=1` is sent once the target is **continuously detected for ~0.4 s**. After a
+shot, the same continuous target receives aim-only packets until it disappears for
 `--target-lost-rearm` seconds.
+
+At each shot the Mac prints the commanded aim and the Hub reports the actual
+encoder angles:
+
+```text
+[FIRE]    target=(531,202) predict=(537,210) aim pan=+33.4deg tilt=72.1deg (pan_val=95 tilt_val=20)
+[DATASET] sample 1: x=531 y=202 pan_angle=-138 tilt_angle=52 -> aim_dataset.csv
+```
 
 | Option | Purpose |
 |--------|---------|
-| `--flight-time` | Projectile travel time used by the parabolic predictor |
-| `--fire-px` | Center lock window, in pixels |
-| `--fire-confirm-frames` | Consecutive in-window frames required before firing (default `2`) |
-| `--target-lost-rearm` | Seconds target must disappear before the next shot is allowed (default `0.5`) |
+| `--dry-run` | Run vision + logs with no BLE (no robot needed) |
 | `--no-fire` | Track and aim without sending `fire=1` |
+| `--target-lost-rearm` | Seconds target must disappear before the next shot is allowed (default `0.5`) |
 | `--min-area` | Minimum red contour area |
+| `--mirror` / `--no-mirror` | Mirror the camera image (default mirrored) |
 | `--send-interval` | Minimum BLE command interval |
-| `--post-recovery-replay` | Aim-only replay window after BLE/Hub recovery; fire commands are never replayed |
 | `--dataset` / `--no-dataset` | Save or disable `SHOT`-joined calibration rows in `aim_dataset.csv` |
 | `--camera`, `--width`, `--height` | Camera index and frame size |
 | `--no-auto-start` | Disable Mac-side remote START |
 | `--connect-timeout` | BLE connect timeout in seconds (default `45`) |
 | `--connect-attempts` | BLE scan/connect retries before giving up (default `5`) |
 | `--keep-hub-running` | Leave the Hub program running after the camera script exits (default sends `STOP` so the Hub is ready to re-run) |
+
+> The `~0.4 s` continuous-detection lock is currently a constant in
+> `balloon_intercept.py`. `--fire-px` / `--fire-confirm-frames` exist but no
+> longer gate firing; the old frame-center behaviour lives in
+> `legacy/balloon_intercept_centered.py`.
+
+#### Balloon hit test (step by step)
+
+Goal: hold a red balloon in front of the fixed camera, let the turret aim at its
+angle, fire, and log the detected position + firing angle to verify hits.
+
+1. **Hub**: in [Pybricks Code](https://code.pybricks.com), run
+   `hub_pybricks_gesture_server.py` once, press **Stop**, then disconnect Pybricks
+   Code (it must release the BLE link).
+2. **Mac/Windows**: start the venv and the runner (identical command on both):
+   ```bash
+   cd gesture_bt && source .venv/bin/activate    # Windows: .venv\Scripts\activate
+   python3 -u balloon_intercept.py --hub-name "Team5" --print-sends
+   ```
+   Wait for `[BLE Thread] ...` ready and the `Threaded Interceptor Started` banner.
+3. **(Optional) dry run first**: add `--dry-run` to confirm detection + `[FIRE]`
+   logs with no robot, or `--no-fire` to aim without shooting.
+4. **Hold the balloon** still anywhere in view. Green box/dot = detection, red
+   circle = predicted impact; the turret slews to that angle and fires after the
+   `LOCKING: x.xxs` countdown reaches 0.
+5. **Read the logs** (`[FIRE]` = commanded aim in deg + detected pixel; `[DATASET]`
+   = Hub encoder angles at fire). Each shot also appends one row to
+   `gesture_bt/aim_dataset.csv`.
+6. **Re-fire** the same balloon by moving it out of view for `--target-lost-rearm`
+   s, then back. **Quit** with `q` (sends `STOP`).
+
+Tips: tune the red HSV range in `red_mask()` for a different balloon colour; raise
+`--min-area` to reject small red clutter.
 
 ### 4. Fire and reconnect verification
 
@@ -274,7 +319,7 @@ Passing output includes `SERVER_VERSION gesture_server_2026_06_03_fire_spinup_st
 | Hub absolute-home calibration (`F=-172`, `D=-20`, `C=43`) | ✅ | P2 · P5 |
 | Manual BLE motor test | ✅ | P2 |
 | Hand gesture control + fist-fire latch | ✅ | P3 · P2 |
-| Balloon/target HSV interception + parabolic prediction | ✅ | P3 · P4 |
+| Balloon/target HSV interception + 3D drag/gravity lead-shot, fire at any angle | ✅ | P3 · P4 |
 | One-shot-per-target auto-fire FSM | ✅ | P2 · P4 |
 | Mac-side remote START + `rdy` flow control | ✅ | P2 |
 | Reconnect replay protection: aim-only, never `fire=1` | ✅ | P2 |
