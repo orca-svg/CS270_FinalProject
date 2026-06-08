@@ -219,9 +219,14 @@ def create_object_detector(args: argparse.Namespace):
 
 def red_mask(frame):
     hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
-    mask1 = cv2.inRange(hsv, np.array([0, 120, 70]), np.array([10, 255, 255]))
-    mask2 = cv2.inRange(hsv, np.array([170, 120, 70]), np.array([180, 255, 255]))
-    return mask1 + mask2
+    mask1 = cv2.inRange(hsv, np.array([0, 110, 65]), np.array([10, 255, 255]))
+    mask2 = cv2.inRange(hsv, np.array([170, 110, 65]), np.array([180, 255, 255]))
+    mask = mask1 + mask2
+
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+    return mask
 
 
 def make_fire_context(

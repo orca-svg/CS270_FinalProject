@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import importlib
+import re
 import sys
 from pathlib import Path
 
@@ -83,6 +84,14 @@ INTENT_KEYWORDS: dict[str, tuple[str, ...]] = {
         "많이",
     ),
     "safe": (
+        "do not fire",
+        "do not shoot",
+        "don't fire",
+        "don't shoot",
+        "never fire",
+        "never shoot",
+        "no fire",
+        "no shooting",
         "safe",
         "stop",
         "hold",
@@ -109,16 +118,10 @@ DEFAULT_WAKE_WORDS: tuple[str, ...] = (
 )
 
 
-def analyze_intent(text: str, *, default: str = "safe") -> str:
-    """Map a voice transcript to one supported fire mode.
-
-    Long phrases are checked before short phrases so expressions like
-    "fire at will" or "한 발" are handled predictably. Returning safe by
-    default keeps the robot conservative when a transcript is unclear.
-    """
+def _match_intent(text: str) -> str | None:
     text_norm = str(text).casefold().strip()
     if not text_norm:
-        return normalize_mode(default, default="safe")
+        return None
 
     candidates: list[tuple[int, str, str]] = []
     for mode, keywords in INTENT_KEYWORDS.items():
@@ -127,12 +130,30 @@ def analyze_intent(text: str, *, default: str = "safe") -> str:
             if keyword_norm in text_norm:
                 candidates.append((len(keyword_norm), keyword_norm, mode))
     if candidates:
+        # A recognized stop/cancel phrase must always override a fire phrase.
+        # This prevents transcripts such as "cancel rapid fire" from firing.
+        if any(mode == "safe" for _, _, mode in candidates):
+            return "safe"
+
         # Prefer the most specific phrase across all modes. This keeps natural
         # commands like "open fire" / "fire at will" in burst mode while still
-        # allowing a bare "fire" to mean one precision shot. It also lets
-        # "cease fire" stay safe because "cease" is more specific than "fire".
+        # allowing a bare "fire" to mean one precision shot.
         candidates.sort(reverse=True)
         return candidates[0][2]
+    return None
+
+
+def analyze_intent(text: str, *, default: str = "safe") -> str:
+    """Map a voice transcript to one supported fire mode.
+
+    Safety phrases override firing phrases. Otherwise, the longest matching
+    phrase wins so expressions like "fire at will" remain predictable.
+    Returning safe by default keeps the robot conservative when a transcript is
+    unclear.
+    """
+    mode = _match_intent(text)
+    if mode is not None:
+        return mode
     return normalize_mode(default, default="safe")
 
 
@@ -151,11 +172,28 @@ def parse_wake_words(value: str | None) -> tuple[str, ...]:
 def is_wake_phrase(text: str, wake_words: tuple[str, ...] = DEFAULT_WAKE_WORDS) -> bool:
     """Return True when a recognized phrase should wake the commander.
 
-    Speech-to-text punctuation and casing vary, so matching is deliberately
-    substring-based and case-insensitive, mirroring the collaborator prototype.
+    Speech-to-text punctuation, whitespace, and casing vary, so matching uses
+    word boundaries with flexible separators between wake-word parts.
     """
-    text_norm = str(text).casefold().strip()
-    return any(wake_word.casefold() in text_norm for wake_word in wake_words)
+    text_norm = str(text).casefold()
+    for wake_word in wake_words:
+        parts = re.findall(r"\w+", wake_word.casefold(), flags=re.UNICODE)
+        if not parts:
+            continue
+        pattern = r"(?<!\w)" + r"[\W_]*".join(re.escape(part) for part in parts) + r"(?!\w)"
+        if re.search(pattern, text_norm, flags=re.UNICODE):
+            return True
+    return False
+
+
+def command_from_wake_phrase(
+    text: str,
+    wake_words: tuple[str, ...] = DEFAULT_WAKE_WORDS,
+) -> str | None:
+    """Return a command embedded in a wake-phrase transcript, if present."""
+    if not is_wake_phrase(text, wake_words):
+        return None
+    return _match_intent(text)
 
 
 def write_mode_from_transcript(path: str | Path, transcript: str, *, confidence: float | None = 0.99) -> str:
@@ -221,8 +259,20 @@ def run_commander(args: argparse.Namespace) -> None:
                     )
                     text = recognizer.recognize_google(audio, language=args.language)
                     if is_wake_phrase(text, wake_words):
-                        print("\n🔔 [활성화] 네, 명령을 말씀하세요! (예: Burst fire)")
-                        is_awake = True
+                        mode = command_from_wake_phrase(text, wake_words)
+                        if mode is not None:
+                            write_control_mode(
+                                control_mode_file,
+                                mode,
+                                source="voice",
+                                transcript=text,
+                                confidence=0.99,
+                            )
+                            print(f'🗣️ "{text}" -> [{mode.upper()}]')
+                            print("💤 명령 수행 완료. 다시 호출어 대기 모드로 돌아갑니다.\n")
+                        else:
+                            print("\n🔔 [활성화] 네, 명령을 말씀하세요! (예: Burst fire)")
+                            is_awake = True
                     elif args.verbose:
                         print(f'호출어 아님: "{text}"')
                     continue

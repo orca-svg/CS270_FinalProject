@@ -1,12 +1,22 @@
 import json
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "gesture_bt"))
 
-from voice_commander import DEFAULT_WAKE_WORDS, analyze_intent, build_parser, is_wake_phrase, main, parse_wake_words, write_mode_from_transcript
+from voice_commander import (
+    DEFAULT_WAKE_WORDS,
+    analyze_intent,
+    build_parser,
+    command_from_wake_phrase,
+    is_wake_phrase,
+    main,
+    parse_wake_words,
+    write_mode_from_transcript,
+)
 
 
 class VoiceCommanderTests(unittest.TestCase):
@@ -21,6 +31,12 @@ class VoiceCommanderTests(unittest.TestCase):
         self.assertEqual(analyze_intent("shoot the target"), "single")
         self.assertEqual(analyze_intent("open fire"), "burst")
         self.assertEqual(analyze_intent("rapid fire"), "burst")
+
+    def test_analyze_intent_prioritizes_safety_over_fire_keywords(self):
+        self.assertEqual(analyze_intent("do not fire"), "safe")
+        self.assertEqual(analyze_intent("don't shoot"), "safe")
+        self.assertEqual(analyze_intent("cancel launch"), "safe")
+        self.assertEqual(analyze_intent("cancel rapid fire"), "safe")
 
     def test_analyze_intent_supports_korean_commands(self):
         self.assertEqual(analyze_intent("경계 모드로 전환"), "guard")
@@ -39,7 +55,82 @@ class VoiceCommanderTests(unittest.TestCase):
         self.assertTrue(is_wake_phrase("hey, you"))
         self.assertTrue(is_wake_phrase("hey u"))
         self.assertTrue(is_wake_phrase("헤이 유"))
+        self.assertTrue(is_wake_phrase("헤이유"))
+        self.assertTrue(is_wake_phrase("hey   you"))
+        self.assertTrue(is_wake_phrase("hey. you"))
         self.assertFalse(is_wake_phrase("single precision shot"))
+        self.assertFalse(is_wake_phrase("they usually wait"))
+
+    def test_wake_phrase_can_include_command_in_same_transcript(self):
+        self.assertEqual(command_from_wake_phrase("헤이 유 발사"), "single")
+        self.assertEqual(command_from_wake_phrase("hey you open fire"), "burst")
+        self.assertEqual(command_from_wake_phrase("hey you stop"), "safe")
+        self.assertIsNone(command_from_wake_phrase("hey you"))
+        self.assertIsNone(command_from_wake_phrase("fire"))
+
+    def test_commander_executes_command_in_same_wake_transcript(self):
+        class WaitTimeoutError(Exception):
+            pass
+
+        class UnknownValueError(Exception):
+            pass
+
+        class Microphone:
+            def __init__(self, device_index=None):
+                self.device_index = device_index
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        class Recognizer:
+            transcripts = iter(["헤이 유 발사", KeyboardInterrupt()])
+
+            def adjust_for_ambient_noise(self, source, duration):
+                pass
+
+            def listen(self, source, timeout, phrase_time_limit):
+                value = next(self.transcripts)
+                if isinstance(value, BaseException):
+                    raise value
+                return value
+
+            def recognize_google(self, audio, language):
+                return audio
+
+        fake_sr = types.SimpleNamespace(
+            Recognizer=Recognizer,
+            Microphone=Microphone,
+            WaitTimeoutError=WaitTimeoutError,
+            UnknownValueError=UnknownValueError,
+        )
+
+        import voice_commander
+
+        original_import_module = voice_commander.importlib.import_module
+        voice_commander.importlib.import_module = (
+            lambda name: fake_sr
+            if name == "speech_recognition"
+            else original_import_module(name)
+        )
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                path = Path(tmpdir) / "control_mode.json"
+                args = build_parser().parse_args([
+                    "--control-mode-file",
+                    str(path),
+                    "--language",
+                    "ko-KR",
+                ])
+                voice_commander.run_commander(args)
+                payload = json.loads(path.read_text(encoding="utf-8"))
+        finally:
+            voice_commander.importlib.import_module = original_import_module
+
+        self.assertEqual(payload["mode"], "single")
+        self.assertEqual(payload["transcript"], "헤이 유 발사")
 
     def test_cli_default_wake_words_include_korean_variants(self):
         args = build_parser().parse_args([])
