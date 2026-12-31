@@ -292,7 +292,9 @@ async def run_shooter(args: argparse.Namespace) -> None:
                 pan_val, tilt_val = pixel_to_motor_vals(predict_x, predict_y, frame_w, frame_h)
                 last_aim_command = f"M,{pan_val},{tilt_val},0"
 
-                in_fire_window = abs(predict_x - center_x) < args.fire_px and abs(predict_y - center_y) < args.fire_px
+                in_fire_window = args.fire_anywhere or (
+                    abs(predict_x - center_x) < args.fire_px and abs(predict_y - center_y) < args.fire_px
+                )
                 if fire_state in (TRACKING, LOCKED):
                     if in_fire_window:
                         fire_confirm_count += 1
@@ -308,6 +310,20 @@ async def run_shooter(args: argparse.Namespace) -> None:
                                     predict_y,
                                     pan_val,
                                     tilt_val,
+                                )
+                                # Mac-side aim log at the moment we commit a shot.
+                                # pan_angle/tilt_angle from the Hub SHOT report
+                                # arrive later via the [DATASET] line; this line
+                                # shows the commanded aim in human-readable deg.
+                                pan_deg = pan_val / 100.0 * PAN_MAX_DEG
+                                tilt_deg = (tilt_val + 100) / 200.0 * (TILT_MAX_DEG - TILT_MIN_DEG) + TILT_MIN_DEG
+                                print(
+                                    "[FIRE] target=({},{}) predict=({},{}) "
+                                    "aim pan={:+.1f}deg tilt={:.1f}deg "
+                                    "(pan_val={} tilt_val={})".format(
+                                        target_x, target_y, predict_x, predict_y,
+                                        pan_deg, tilt_deg, pan_val, tilt_val,
+                                    )
                                 )
                                 fire_state = FIRED_FOR_TARGET
                             cv2.putText(frame, "FIRE", (20, 80), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 0, 255), 3)
@@ -423,6 +439,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--send-timeout", type=float, default=2.0)
     parser.add_argument("--post-recovery-replay", type=float, default=POST_RECOVERY_REPLAY_SECONDS)
     parser.add_argument("--no-fire", action="store_true", help="Track targets but never send fire=1; useful for D/F recovery tests.")
+    parser.add_argument(
+        "--fire-anywhere",
+        action="store_true",
+        help="Fire once a target is locked for --fire-confirm-frames, regardless of the frame-center fire window. Use for static held-balloon angle tests.",
+    )
     parser.add_argument("--home-pan", type=command_value, default=HOME_PAN_VAL, help="Pan value sent when no target is visible, -100..100.")
     parser.add_argument("--home-tilt", type=command_value, default=HOME_TILT_VAL, help="Tilt value sent when no target is visible, -100..100.")
     parser.add_argument(
