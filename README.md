@@ -199,16 +199,28 @@ python balloon_intercept.py --hub-name "Team5" --print-sends
 Detects a red target by HSV, predicts a future impact point from smoothed
 velocity + vertical acceleration, and fires automatically with a one-shot per
 target state machine: `TRACKING -> LOCKED -> FIRED_FOR_TARGET -> REARM_WAIT`.
-`fire=1` is sent only after the predicted point stays inside the lock window
-for `--fire-confirm-frames` consecutive frames. After a shot, the same
-continuous target receives aim-only packets until it disappears for
-`--target-lost-rearm` seconds.
+The camera is fixed, so `pixel_to_motor_vals` aims the turret at the target's
+absolute pan/tilt angle wherever it sits in the frame. By default `fire=1` is
+sent as soon as the target holds steady for `--fire-confirm-frames` consecutive
+frames, at whatever angle it is — it does **not** need to be at frame center.
+Pass `--require-center` to restore the legacy behaviour that only fires inside
+the `--fire-px` center window. After a shot, the same continuous target receives
+aim-only packets until it disappears for `--target-lost-rearm` seconds.
+
+At each shot the Mac prints the commanded aim and the Hub reports the actual
+encoder angles:
+
+```text
+[FIRE]    target=(531,202) predict=(537,210) aim pan=+33.4deg tilt=57.9deg (pan_val=95 tilt_val=44)
+[DATASET] sample 1: x=531 y=202 pan_angle=-138 tilt_angle=18 -> aim_dataset.csv
+```
 
 | Option | Purpose |
 |--------|---------|
 | `--flight-time` | Projectile travel time used by the parabolic predictor |
-| `--fire-px` | Center lock window, in pixels |
-| `--fire-confirm-frames` | Consecutive in-window frames required before firing (default `2`) |
+| `--require-center` | Only fire when the predicted point is inside the `--fire-px` center window (legacy). Default fires at any angle |
+| `--fire-px` | Center lock window in pixels (only used with `--require-center`) |
+| `--fire-confirm-frames` | Consecutive locked frames required before firing (default `2`) |
 | `--target-lost-rearm` | Seconds target must disappear before the next shot is allowed (default `0.5`) |
 | `--no-fire` | Track and aim without sending `fire=1` |
 | `--min-area` | Minimum red contour area |
@@ -220,6 +232,41 @@ continuous target receives aim-only packets until it disappears for
 | `--connect-timeout` | BLE connect timeout in seconds (default `45`) |
 | `--connect-attempts` | BLE scan/connect retries before giving up (default `5`) |
 | `--keep-hub-running` | Leave the Hub program running after the camera script exits (default sends `STOP` so the Hub is ready to re-run) |
+
+#### Balloon hit test (step by step)
+
+Goal: hold a red balloon in front of the fixed camera, let the turret aim at
+its angle, fire, and log the detected position and firing angle to verify hits.
+
+1. **Hub**: in [Pybricks Code](https://code.pybricks.com), open and run
+   `hub_pybricks_gesture_server.py` once, press **Stop**, then disconnect
+   Pybricks Code (it must release the BLE link).
+2. **Mac**: start the venv and the runner.
+   ```bash
+   cd gesture_bt && source .venv/bin/activate
+   python3 -u balloon_intercept.py --hub-name "Team5" --print-sends
+   ```
+   Wait for `[READY]` / `rdy`; the Hub display shows `BT`.
+3. **(Optional) confirm aim before live fire** — add `--no-fire` first to watch
+   the turret track the balloon without shooting, then restart without it.
+4. **Hold the balloon** still anywhere in the camera view. A green box/dot marks
+   the detection, a red circle the predicted point; the turret slews to that
+   angle. After `--fire-confirm-frames` (default `2`) stable frames it fires.
+5. **Read the logs** for each shot:
+   ```text
+   [FIRE]    target=(531,202) predict=(537,210) aim pan=+33.4deg tilt=57.9deg (pan_val=95 tilt_val=44)
+   [DATASET] sample 1: x=531 y=202 pan_angle=-138 tilt_angle=18 -> aim_dataset.csv
+   ```
+   - `[FIRE]` = commanded aim (pan ±35°, tilt 0–80°) and the detected pixel.
+   - `[DATASET]` = the Hub's actual encoder angles at fire (`SHOT f/d`).
+   - Each shot also appends one row to `gesture_bt/aim_dataset.csv`.
+6. **Check the hit** against the printed angle. To re-fire the same balloon,
+   move it out of view for `--target-lost-rearm` s, then bring it back.
+7. **Quit** with `q` in the camera window (sends `STOP` to the Hub).
+
+Tips: tune the red HSV range in `red_mask()` if your balloon is a different
+shade; raise `--min-area` to reject small red clutter; add `--require-center`
+only if you want the legacy center-window fire gate.
 
 ### 4. Fire and reconnect verification
 

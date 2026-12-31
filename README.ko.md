@@ -193,15 +193,26 @@ python balloon_intercept.py --hub-name "Team5" --print-sends
 
 HSV로 빨간 표적을 감지하고, EMA로 부드럽게 추정한 속도 + 수직 가속도로 미래
 탄착점을 예측한다. 자동 발사는 한 표적 1발 상태기계로 동작한다:
-`TRACKING -> LOCKED -> FIRED_FOR_TARGET -> REARM_WAIT`. 예측점이 lock window 안에
-`--fire-confirm-frames` 프레임 연속 들어올 때만 `fire=1`을 보내며, 발사 후 같은
+`TRACKING -> LOCKED -> FIRED_FOR_TARGET -> REARM_WAIT`. 카메라가 고정이라
+`pixel_to_motor_vals`가 표적이 화면 어디에 있든 그 절대 pan/tilt 각도로 포탑을
+조준한다. **기본값은 표적이 `--fire-confirm-frames` 프레임 연속 안정되면 그
+각도에서 바로 `fire=1`을 보낸다 — 화면 중앙에 올 필요가 없다.** 중앙 window
+안에서만 발사하던 옛 동작이 필요하면 `--require-center`를 붙인다. 발사 후 같은
 연속 표적에는 `--target-lost-rearm`초 동안 사라지기 전까지 조준 명령만 보낸다.
+
+발사 시 Mac은 명령한 조준각을, Hub는 실측 엔코더각을 각각 출력한다:
+
+```text
+[FIRE]    target=(531,202) predict=(537,210) aim pan=+33.4deg tilt=57.9deg (pan_val=95 tilt_val=44)
+[DATASET] sample 1: x=531 y=202 pan_angle=-138 tilt_angle=18 -> aim_dataset.csv
+```
 
 | 옵션 | 목적 |
 |------|------|
 | `--flight-time` | 포물선 예측에 쓰는 발사체 도달 예상 시간 |
-| `--fire-px` | 화면 중심 lock window 픽셀 크기 |
-| `--fire-confirm-frames` | 발사 전 lock window 안에 연속으로 들어와야 하는 프레임 수(기본 `2`) |
+| `--require-center` | 예측점이 `--fire-px` 중앙 window 안일 때만 발사(옛 동작). 기본값은 어느 각도에서나 발사 |
+| `--fire-px` | 화면 중심 lock window 픽셀 크기 (`--require-center`일 때만 사용) |
+| `--fire-confirm-frames` | 발사 전 연속으로 lock돼야 하는 프레임 수(기본 `2`) |
 | `--target-lost-rearm` | 다음 발사를 허용하기 위해 표적이 사라져야 하는 시간(기본 `0.5`) |
 | `--no-fire` | `fire=1` 없이 추적/조준만 수행 |
 | `--min-area` | 빨간 contour 최소 면적 |
@@ -213,6 +224,41 @@ HSV로 빨간 표적을 감지하고, EMA로 부드럽게 추정한 속도 + 수
 | `--connect-timeout` | BLE 연결 타임아웃(초, 기본 `45`) |
 | `--connect-attempts` | 포기 전 BLE 스캔/연결 재시도 횟수(기본 `5`) |
 | `--keep-hub-running` | 카메라 스크립트 종료 후에도 Hub 프로그램 유지(기본은 `STOP` 전송으로 재실행 준비) |
+
+#### 풍선 명중 테스트 (단계별)
+
+목표: 고정 카메라 앞에 빨간 풍선을 들고, 포탑이 그 각도로 조준해 발사하게 한 뒤,
+인식 위치와 발사 각도를 로그로 뽑아 명중 여부를 확인한다.
+
+1. **Hub**: [Pybricks Code](https://code.pybricks.com)에서
+   `hub_pybricks_gesture_server.py`를 열어 1회 실행 → **Stop** → Pybricks Code
+   연결 해제(BLE를 놓아줘야 함).
+2. **Mac**: venv 활성화 후 러너 실행.
+   ```bash
+   cd gesture_bt && source .venv/bin/activate
+   python3 -u balloon_intercept.py --hub-name "Team5" --print-sends
+   ```
+   `[READY]` / `rdy`를 기다린다. Hub 화면에 `BT` 표시.
+3. **(선택) 발사 전 조준 확인** — 먼저 `--no-fire`를 붙여 발사 없이 포탑이 풍선을
+   따라가는지 본 뒤, 옵션을 빼고 다시 실행한다.
+4. **풍선을 화면 아무 위치에나** 가만히 든다. 초록 박스/점은 인식 위치, 빨간 원은
+   예측 위치를 나타내며, 포탑이 그 각도로 회전한다. `--fire-confirm-frames`(기본
+   `2`) 프레임 안정되면 발사한다.
+5. 발사할 때마다 **로그 확인**:
+   ```text
+   [FIRE]    target=(531,202) predict=(537,210) aim pan=+33.4deg tilt=57.9deg (pan_val=95 tilt_val=44)
+   [DATASET] sample 1: x=531 y=202 pan_angle=-138 tilt_angle=18 -> aim_dataset.csv
+   ```
+   - `[FIRE]` = 명령한 조준각(pan ±35°, tilt 0–80°)과 인식 픽셀.
+   - `[DATASET]` = 발사 순간 Hub 실측 엔코더각(`SHOT f/d`).
+   - 매 발사마다 `gesture_bt/aim_dataset.csv`에 한 줄씩 기록된다.
+6. 출력된 각도와 **명중 결과**를 대조한다. 같은 풍선으로 재발사하려면
+   `--target-lost-rearm`초 동안 화면 밖으로 뺐다가 다시 들인다.
+7. 카메라 창에서 **`q`**로 종료(Hub에 `STOP` 전송).
+
+팁: 풍선 색이 다르면 `red_mask()`의 빨강 HSV 범위를 조정하고, 작은 빨간 잡음은
+`--min-area`를 올려 걸러낸다. 옛 중앙 window 발사 게이트가 필요할 때만
+`--require-center`를 붙인다.
 
 ### 4. 발사와 재연결 검증
 
